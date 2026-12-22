@@ -264,7 +264,7 @@ fn reboot_fallback_is_refused_as_disabled_before_anything_runs() {
         "uninstall",
         "--schedule-reboot-delete",
         "--remove-junk",
-        "high",
+        "very-good",
         "--dry-run",
         "--json",
         "app-1",

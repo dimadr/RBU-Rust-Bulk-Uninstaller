@@ -430,8 +430,9 @@ mod tests {
     fn hex_body(text: &str, prefix: &str) -> Vec<u8> {
         let start = text.find(prefix).expect("prefix") + prefix.len();
         let rest = &text[start..];
-        let end = rest.find("\r\n").unwrap_or(rest.len());
-        let body = rest[..end].replace("\\\r\n  ", "");
+        let joined = rest.replace("\\\r\n  ", "");
+        let end = joined.find("\r\n").unwrap_or(joined.len());
+        let body = &joined[..end];
         if body.is_empty() {
             return Vec::new();
         }
@@ -590,9 +591,12 @@ mod tests {
         );
         let registry = MockRegistry::new().with_key(key.clone(), vec![]);
         let writer = MemoryWriter::default();
-        RegistryBackup::build(&registry, &writer, Path::new(r"C:\Backup\1"), &[key]).unwrap();
+        let backup =
+            RegistryBackup::build(&registry, &writer, Path::new(r"C:\Backup\1"), &[key]).unwrap();
         let files = writer.files.lock().unwrap();
-        let reg = files.values().next().unwrap();
+        let reg = files
+            .get(&backup.directory.join(&backup.entries[0].file))
+            .expect("reg file");
         let text = decode(reg);
         assert!(text.contains(
             r"[HKEY_LOCAL_MACHINE\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Gone]"
@@ -608,9 +612,12 @@ mod tests {
         );
         let registry = MockRegistry::new().with_key(key.clone(), vec![]);
         let writer = MemoryWriter::default();
-        RegistryBackup::build(&registry, &writer, Path::new(r"C:\Backup\2"), &[key]).unwrap();
+        let backup =
+            RegistryBackup::build(&registry, &writer, Path::new(r"C:\Backup\2"), &[key]).unwrap();
         let files = writer.files.lock().unwrap();
-        let reg = files.values().next().unwrap();
+        let reg = files
+            .get(&backup.directory.join(&backup.entries[0].file))
+            .expect("reg file");
         let text = decode(reg);
         assert!(text.contains(
             r"[HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall\Gone]"
@@ -630,9 +637,12 @@ mod tests {
             }],
         );
         let writer = MemoryWriter::default();
-        RegistryBackup::build(&registry, &writer, Path::new(r"C:\Backup"), &[key]).unwrap();
+        let backup =
+            RegistryBackup::build(&registry, &writer, Path::new(r"C:\Backup"), &[key]).unwrap();
         let files = writer.files.lock().unwrap();
-        let reg = files.values().next().unwrap();
+        let reg = files
+            .get(&backup.directory.join(&backup.entries[0].file))
+            .expect("reg file");
         let text = decode(reg);
         assert!(text.contains("\"Path\"=hex(2):"));
     }
@@ -649,9 +659,12 @@ mod tests {
             }],
         );
         let writer = MemoryWriter::default();
-        RegistryBackup::build(&registry, &writer, Path::new(r"C:\Backup"), &[key]).unwrap();
+        let backup =
+            RegistryBackup::build(&registry, &writer, Path::new(r"C:\Backup"), &[key]).unwrap();
         let files = writer.files.lock().unwrap();
-        let reg = files.values().next().unwrap();
+        let reg = files
+            .get(&backup.directory.join(&backup.entries[0].file))
+            .expect("reg file");
         let text = decode(reg);
         assert!(text.contains("\"Big\"=hex(b):07,00,00,00,00,00,00,00"));
     }

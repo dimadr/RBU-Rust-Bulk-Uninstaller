@@ -883,6 +883,7 @@ mod tests {
 
     /// The native path a registry link points at, `\Registry\User\<SID>\...`.
     fn native_path(key: &RegistryKey) -> String {
+        use std::mem::size_of;
         use windows::Win32::Foundation::{LocalFree, HLOCAL};
         use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
         use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
@@ -892,16 +893,17 @@ mod tests {
         // SAFETY: the pseudo-handle is always valid; `token` is an out pointer.
         unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
             .expect("open own token");
-        let mut buffer = [0u8; 256];
+        let mut buffer = [0u64; 32];
         let mut returned = 0u32;
-        // SAFETY: `buffer` is large enough for a TOKEN_USER with any SID and
-        // stays alive for the call; `returned` is a valid out pointer.
+        // SAFETY: `buffer` is 8-byte aligned, large enough for a TOKEN_USER
+        // with any SID, and stays alive for the call; `returned` is a valid
+        // out pointer.
         unsafe {
             GetTokenInformation(
                 token,
                 TokenUser,
                 Some(buffer.as_mut_ptr().cast()),
-                buffer.len() as u32,
+                (buffer.len() * size_of::<u64>()) as u32,
                 &mut returned,
             )
         }
@@ -925,7 +927,8 @@ mod tests {
     fn create_symbolic_link(root: &RegistryKey, name: &str, target: &str) {
         use windows::Win32::System::Registry::KEY_ALL_ACCESS;
 
-        let parent = open_chain(root, KEY_CREATE_SUB_KEY).expect("open the scratch root");
+        let parent =
+            open_chain(root, KEY_CREATE_SUB_KEY | KEY_QUERY_VALUE).expect("open the scratch root");
         let mut link = HKEY::default();
         // SAFETY: `parent` is a live key handle, `name` is null-terminated for
         // the call and `link` is a valid out pointer. `REG_OPTION_CREATE_LINK`

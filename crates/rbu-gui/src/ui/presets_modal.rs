@@ -267,7 +267,9 @@ mod tests {
                 ..Default::default()
             };
             let mut out = PresetModalOutput::default();
-            let _ = Context::default().run_ui(input, |ui| {
+            let ctx = Context::default();
+            crate::theme::install_fonts(&ctx);
+            let _ = ctx.run_ui(input, |ui| {
                 out = show(ui.ctx(), &mut state, &apps);
             });
             assert!(out.apply.is_none(), "an ambiguous preset cannot be applied");

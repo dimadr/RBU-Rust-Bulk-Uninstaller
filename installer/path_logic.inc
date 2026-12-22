@@ -18,7 +18,7 @@ const
   PathHiveHKLM = 2;
 
 type
-  TPathAction = (paKeep, paAdd, paRemove);
+  TPathAction = (paKeep, paAdd, paRemove, paForget);
 
   { One hive as the installer found it. RecordEntry is the PATH entry the
     installer itself added to this hive on an earlier run, '' when it added
@@ -95,6 +95,37 @@ begin
   end;
 end;
 
+function CountPathEntries(const Value, Entry: String): Integer;
+var
+  Rest, Item: String;
+  Separator: Integer;
+begin
+  Result := 0;
+  if NormalizePathEntry(Entry) = '' then
+    Exit;
+  Rest := Value;
+  while True do
+  begin
+    Separator := Pos(';', Rest);
+    if Separator > 0 then
+    begin
+      Item := Copy(Rest, 1, Separator - 1);
+      Delete(Rest, 1, Separator);
+    end
+    else
+    begin
+      Item := Rest;
+      Rest := '';
+    end;
+
+    if SamePathEntry(Item, Entry) then
+      Result := Result + 1;
+
+    if Separator = 0 then
+      Break;
+  end;
+end;
+
 function AddPathEntry(const Value, Entry: String): String;
 begin
   if PathContains(Value, Entry) then
@@ -152,23 +183,35 @@ end;
   WantedHive is the hive the user asked for the entry in (PathHiveNone when
   the task is unchecked or RBU is being uninstalled).
 
-  An entry is only ever removed when the installer's own record says that it
-  put that entry there. Whatever the user added is left alone. }
+  An entry is only ever removed when the installer's own record names that
+  exact entry and the PATH contains exactly one copy of it. A duplicate, a
+  missing entry or a record for another path is ambiguous: the PATH is left
+  untouched and the stale record is forgotten with paForget. Whatever the
+  user added is left alone. }
 function PlanPathHive(Hive: Integer; const State: TPathHiveState;
   const Entry: String; WantedHive: Integer): TPathAction;
 var
-  Owned: Boolean;
+  HasRecord, Owned, Present: Boolean;
 begin
-  Owned := NormalizePathEntry(State.RecordEntry) <> '';
+  HasRecord := NormalizePathEntry(State.RecordEntry) <> '';
+  Owned := HasRecord and SamePathEntry(State.RecordEntry, Entry);
+  Present := PathContains(State.Value, Entry);
   if Hive = WantedHive then
   begin
-    if PathContains(State.Value, Entry) then
-      Result := paKeep
+    if Present then
+    begin
+      if HasRecord and not Owned then
+        Result := paForget
+      else
+        Result := paKeep;
+    end
     else
       Result := paAdd;
   end
-  else if Owned then
+  else if Owned and (CountPathEntries(State.Value, Entry) = 1) then
     Result := paRemove
+  else if HasRecord then
+    Result := paForget
   else
     Result := paKeep;
 end;
@@ -180,7 +223,8 @@ function ApplyPathAction(var State: TPathHiveState; Action: TPathAction;
 begin
   Result := False;
   case Action of
-    paKeep: ;
+    paKeep:
+      Result := False;
     paAdd:
       begin
         State.Value := AddPathEntry(State.Value, Entry);
@@ -190,6 +234,11 @@ begin
     paRemove:
       begin
         State.Value := RemovePathEntry(State.Value, State.RecordEntry);
+        State.RecordEntry := '';
+        Result := True;
+      end;
+    paForget:
+      begin
         State.RecordEntry := '';
         Result := True;
       end;

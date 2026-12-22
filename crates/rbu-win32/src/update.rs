@@ -505,8 +505,7 @@ pub enum Startup {
 pub fn portable_swap_startup() -> Result<Startup, Win32Error> {
     let arguments: Vec<OsString> = std::env::args_os().collect();
     if let Some(journal) = helper_switch(arguments.iter().map(|arg| arg.as_os_str())) {
-        let result = swap_or_rollback(&journal);
-        write_result(&journal, &result);
+        let _ = swap_or_rollback(&journal);
         return Ok(Startup::Helper);
     }
     Ok(resume_interrupted_swap())
@@ -621,6 +620,12 @@ fn spawn_helper(helper: &Path, journal: &Path) -> Result<(), Win32Error> {
 
 /// Run the swap a journal describes, to a result the next start can report.
 fn swap_or_rollback(journal_path: &Path) -> SwapResult {
+    let result = run_swap_or_rollback(journal_path);
+    write_result(journal_path, &result);
+    result
+}
+
+fn run_swap_or_rollback(journal_path: &Path) -> SwapResult {
     let Some(dir) = journal_path.parent() else {
         return SwapResult::failed("the swap journal has no folder");
     };
@@ -645,6 +650,7 @@ fn swap_or_rollback(journal_path: &Path) -> SwapResult {
         SwapState::Done => Ok("already finished".to_string()),
     };
     drop(held);
+    remove_empty_backup_parent(&journal.backup);
     journal.state = SwapState::Done;
     let _ = write_journal(dir, &journal);
     let result = SwapResult::from_outcome(&outcome);
@@ -666,6 +672,17 @@ fn swap_or_rollback(journal_path: &Path) -> SwapResult {
         }
     }
     result
+}
+
+/// Drop the per-swap backup parent once it is empty; other tokens in it, if
+/// any, keep the folder alive.
+fn remove_empty_backup_parent(backup: &Path) {
+    let Some(parent) = backup.parent() else {
+        return;
+    };
+    if parent.file_name().and_then(|name| name.to_str()) == Some(BACKUP_DIR) {
+        let _ = std::fs::remove_dir(parent);
+    }
 }
 
 /// Apply the verified payload; on any failure put the previous version back.

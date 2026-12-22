@@ -262,11 +262,15 @@ pub fn rollback_portable_swap(
     added: Option<&[PathBuf]>,
 ) -> Result<usize, SwapError> {
     let mut restored = 0usize;
+    let mut restored_paths = Vec::new();
     let mut originals = Vec::new();
     collect_files(backup_dir, &mut originals)?;
     for backup in originals {
-        let relative = backup.strip_prefix(backup_dir).unwrap_or(backup.as_path());
-        let dest = target_dir.join(relative);
+        let relative = backup
+            .strip_prefix(backup_dir)
+            .unwrap_or(backup.as_path())
+            .to_path_buf();
+        let dest = target_dir.join(&relative);
         if let Ok(metadata) = std::fs::symlink_metadata(&dest) {
             if metadata.is_file() {
                 std::fs::remove_file(&dest).map_err(io("remove", &dest))?;
@@ -276,15 +280,18 @@ pub fn rollback_portable_swap(
             std::fs::create_dir_all(parent).map_err(io("create", parent))?;
         }
         std::fs::rename(&backup, &dest).map_err(io("restore", &dest))?;
+        restored_paths.push(relative);
         restored += 1;
     }
     for relative in added.unwrap_or_default() {
         let dest = target_dir.join(relative);
         // Only a file the swap wrote is removed, and only when no original
-        // was backed up for it.
-        if !backup_dir.join(relative).exists()
-            && std::fs::symlink_metadata(&dest).is_ok_and(|metadata| metadata.is_file())
-        {
+        // was backed up for it. `added` lists every archive entry, so skip
+        // the ones whose originals were just restored from the backup.
+        if restored_paths.contains(relative) || backup_dir.join(relative).exists() {
+            continue;
+        }
+        if std::fs::symlink_metadata(&dest).is_ok_and(|metadata| metadata.is_file()) {
             std::fs::remove_file(&dest).map_err(io("remove", &dest))?;
         }
     }
@@ -447,7 +454,7 @@ mod tests {
         // Half-installed: one new file written, one original still missing.
         std::fs::write(dir.join("a.txt"), b"half new").unwrap();
         std::fs::write(dir.join("c.txt"), b"fresh").unwrap();
-        let added = [PathBuf::from("c.txt")];
+        let added = [PathBuf::from("a.txt"), PathBuf::from("c.txt")];
 
         let restored = rollback_portable_swap(&dir, &backup, Some(&added)).unwrap();
 

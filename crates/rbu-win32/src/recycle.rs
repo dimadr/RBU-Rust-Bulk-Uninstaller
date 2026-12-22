@@ -50,7 +50,8 @@ use windows::Win32::Storage::FileSystem::{
     FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
     FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_NAME_NORMALIZED, FILE_NAME_OPENED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    FILE_NAME_NORMALIZED, FILE_NAME_OPENED, FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING,
 };
 use windows::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -92,8 +93,14 @@ const TAMPER_MASK: u32 = 0x0001_0000 // DELETE
     | 0x0000_0100 // FILE_WRITE_ATTRIBUTES
     | 0x4000_0000 // GENERIC_WRITE
     | 0x1000_0000; // GENERIC_ALL
+/// Listing a folder.
+const LIST_DIRECTORY: u32 = 0x0000_0001;
 /// Creating a file inside a folder.
 const ADD_FILE: u32 = 0x0000_0002;
+/// Creating a subfolder inside a folder.
+const ADD_SUBDIRECTORY: u32 = 0x0000_0004;
+/// Traversing a folder to reach an entry in it.
+const TRAVERSE: u32 = 0x0000_0020;
 /// An entry that applies to future children only.
 const INHERIT_ONLY_ACE: u8 = 0x8;
 
@@ -104,9 +111,11 @@ const LOCAL_ADMINISTRATORS: &str = "S-1-5-32-544";
 
 /// Name prefixes of the bin files this module writes, laid out like the
 /// shell's own entries: `$I` holds the metadata the shell reads, `$R` the
-/// item itself, and both share what follows the prefix.
-const METADATA_PREFIX: &str = "$IRBU";
-const DATA_PREFIX: &str = "$RRBU";
+/// item itself, and both share the six-character identifier that follows.
+const METADATA_PREFIX: &str = "$I";
+const DATA_PREFIX: &str = "$R";
+const NAME_LENGTH: usize = 6;
+const NAME_ATTEMPTS: u32 = 32;
 
 /// Offset of the deletion time inside the metadata file.
 const METADATA_TIME_OFFSET: u64 = 16;
@@ -468,6 +477,27 @@ struct RecycleBin {
 /// Set once the leftovers of an interrupted run have been dealt with.
 static FLUSHED: AtomicBool = AtomicBool::new(false);
 
+/// The outcome of one attempt to put an item into the bin under one name.
+enum AttemptError {
+    /// The name is already taken; another name may work.
+    Collision(Win32Error),
+    /// The attempt failed for another reason; do not retry.
+    Failed(Win32Error),
+}
+
+fn is_already_exists(error: &Win32Error) -> bool {
+    matches!(error, Win32Error::Io(io) if io.kind() == std::io::ErrorKind::AlreadyExists)
+        || matches!(error.code(), 80 | 183)
+}
+
+/// A six-character identifier shared by one `$I`/`$R` pair.
+fn recycle_suffix() -> String {
+    let token = unique_token();
+    let mut suffix: String = token.chars().take(NAME_LENGTH).collect();
+    suffix.make_ascii_uppercase();
+    suffix
+}
+
 fn recycle(path: &Path) -> Result<RemoveOutcome, Win32Error> {
     let pinned = pin(path)?;
     let bin = open_recycle_bin(&pinned)?;
@@ -475,39 +505,74 @@ fn recycle(path: &Path) -> Result<RemoveOutcome, Win32Error> {
 
     let original = pinned.original_path()?;
     let size = tree_size(path, pinned.is_dir, &information(pinned.target.raw())?);
-    let token = unique_token();
-    let metadata = bin.path.join(format!("{METADATA_PREFIX}{token}"));
+    let mut last_collision = None;
+    for _ in 0..NAME_ATTEMPTS {
+        let suffix = recycle_suffix();
+        match recycle_into(&bin, &pinned, &original, size, &suffix) {
+            Ok(()) => {
+                drop(pinned);
+                drop(bin);
+                gone(path)?;
+                return Ok(RemoveOutcome::Recycled);
+            }
+            Err(AttemptError::Collision(error)) => last_collision = Some(error),
+            Err(AttemptError::Failed(error)) => return Err(error),
+        }
+    }
+    Err(last_collision.unwrap_or_else(|| {
+        refuse(format!(
+            "could not reserve a free Recycle Bin name for {}",
+            path.display()
+        ))
+    }))
+}
 
-    // The metadata goes first with its time left at zero: an interruption
-    // from here on leaves either a dangling metadata file, which
-    // `flush_stale` discards, or a complete entry the shell can restore.
-    write_metadata(&metadata, &original, size, 0)?;
-    let moved = rename_into(
-        pinned.target.raw(),
-        bin.folder.raw(),
-        &format!("{DATA_PREFIX}{token}"),
-    );
-    if let Err(error) = moved {
+/// Put one checked object into the verified bin folder under `suffix`.
+///
+/// The metadata goes first with its time left at zero: an interruption from
+/// here on leaves either a dangling metadata file, which `flush_stale`
+/// discards, or a complete entry the shell can restore. If the move itself
+/// fails, the metadata is removed again and the original is left where it was.
+fn recycle_into(
+    bin: &RecycleBin,
+    pinned: &Pinned,
+    original: &str,
+    size: u64,
+    suffix: &str,
+) -> Result<(), AttemptError> {
+    let metadata = bin.path.join(format!("{METADATA_PREFIX}{suffix}"));
+    let data_name = format!("{DATA_PREFIX}{suffix}");
+    if let Err(error) = write_metadata(&metadata, original, size, 0) {
+        return Err(if is_already_exists(&error) {
+            AttemptError::Collision(error)
+        } else {
+            AttemptError::Failed(error)
+        });
+    }
+    if let Err(error) = rename_into(pinned.target.raw(), bin.folder.raw(), &data_name) {
         let _ = std::fs::remove_file(&metadata);
-        return Err(error);
+        return Err(if is_already_exists(&error) {
+            AttemptError::Collision(error)
+        } else {
+            AttemptError::Failed(error)
+        });
     }
     // The handle followed the object, so this is the same one that was checked.
+    let target_path = final_path(pinned.target.raw()).map_err(AttemptError::Failed)?;
+    let folder_path = final_path(bin.folder.raw()).map_err(AttemptError::Failed)?;
     let inside = is_direct_child(
-        &normalize_path_key(Path::new(&final_path(pinned.target.raw())?)),
-        &normalize_path_key(Path::new(&final_path(bin.folder.raw())?)),
+        &normalize_path_key(Path::new(&target_path)),
+        &normalize_path_key(Path::new(&folder_path)),
     );
     if !inside {
-        return Err(Win32Error::Message(format!(
+        let _ = std::fs::remove_file(&metadata);
+        return Err(AttemptError::Failed(Win32Error::Message(format!(
             "{} did not end up inside the Recycle Bin folder",
-            path.display()
-        )));
+            original
+        ))));
     }
-    stamp_time(&metadata, filetime_now())?;
-
-    drop(pinned);
-    drop(bin);
-    gone(path)?;
-    Ok(RemoveOutcome::Recycled)
+    stamp_time(&metadata, filetime_now()).map_err(AttemptError::Failed)?;
+    Ok(())
 }
 
 /// The Recycle Bin folder for this user on the target's volume.
@@ -538,11 +603,13 @@ fn open_recycle_bin(pinned: &Pinned) -> Result<RecycleBin, Win32Error> {
 
     let sid = user_sid()?;
     let folder_path = root_path.join(sid);
-    let folder = match open(&folder_path, READ_ATTRIBUTES | READ_CONTROL) {
+    let folder_access =
+        READ_ATTRIBUTES | READ_CONTROL | LIST_DIRECTORY | ADD_FILE | ADD_SUBDIRECTORY | TRAVERSE;
+    let folder = match open(&folder_path, folder_access) {
         Ok(handle) => handle,
         Err(error) if matches!(error.code(), 2 | 3) => {
             create_dir_with(&folder_path, &user_private_sddl(sid))?;
-            open(&folder_path, READ_ATTRIBUTES | READ_CONTROL)?
+            open(&folder_path, folder_access)?
         }
         Err(error) => {
             return Err(refuse(format!(
@@ -667,7 +734,12 @@ pub(crate) fn verify_private(handle: HANDLE, user: &str, strict: bool) -> Result
     // SAFETY: `entries` points to an ACL inside `descriptor`, alive while
     // `_descriptor` lives.
     let count = unsafe { (*entries).AceCount };
-    let forbidden = TAMPER_MASK | if strict { ADD_FILE } else { 0 };
+    let forbidden = TAMPER_MASK
+        | if strict {
+            ADD_FILE | ADD_SUBDIRECTORY
+        } else {
+            0
+        };
     for index in 0..u32::from(count) {
         let mut ace: *mut c_void = std::ptr::null_mut();
         // SAFETY: `entries` is a valid ACL and `index` is below `AceCount`.
@@ -716,22 +788,29 @@ fn is_trusted(sid: &str, user: &str) -> bool {
 /// folder that was verified, whatever their names resolve to elsewhere.
 fn rename_into(handle: HANDLE, directory: HANDLE, name: &str) -> Result<(), Win32Error> {
     let name: Vec<u16> = name.encode_utf16().collect();
-    let length = 20 + name.len() * 2;
+    let name_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let root_offset = std::mem::offset_of!(FILE_RENAME_INFO, RootDirectory);
+    let length_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileNameLength);
+    let length = size_of::<FILE_RENAME_INFO>() + name.len() * 2;
     let mut buffer = vec![0u64; length.div_ceil(8)];
     let base = buffer.as_mut_ptr().cast::<u8>();
     // SAFETY: `buffer` is 8-byte aligned and holds at least `length` bytes.
-    // On every 64-bit target `FILE_RENAME_INFO` places `ReplaceIfExists` at
-    // 0, `RootDirectory` at 8, `FileNameLength` at 16 and `FileName` at 20;
-    // each write stays inside its field and nothing is replaced if taken.
+    // The struct has `FileName[1]`, so `size_of` already leaves room for the
+    // first unit; the rest of the name and the NUL terminator stay inside the
+    // allocation, and `ReplaceIfExists` is zero so nothing is overwritten.
     unsafe {
         base.cast::<u32>().write_unaligned(0);
-        base.add(8)
-            .cast::<*mut c_void>()
-            .write_unaligned(directory.0);
-        base.add(16)
+        base.add(root_offset)
+            .cast::<HANDLE>()
+            .write_unaligned(directory);
+        base.add(length_offset)
             .cast::<u32>()
             .write_unaligned((name.len() * 2) as u32);
-        std::ptr::copy_nonoverlapping(name.as_ptr(), base.add(20).cast::<u16>(), name.len());
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            base.add(name_offset).cast::<u16>(),
+            name.len(),
+        );
         SetFileInformationByHandle(handle, FileRenameInfo, base as *const c_void, length as u32)
     }?;
     Ok(())
@@ -886,16 +965,17 @@ pub(crate) fn user_sid() -> Result<&'static str, Win32Error> {
         // SAFETY: the pseudo-handle is always valid; `token` is an out pointer.
         unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.ok()?;
         let token = OwnedHandle(token);
-        let mut buffer = [0u8; 256];
+        let mut buffer = [0u64; 32];
         let mut returned = 0u32;
-        // SAFETY: `token` is live, `buffer` holds a `TOKEN_USER` followed by
-        // its SID and outlives the call; `returned` is a valid out pointer.
+        // SAFETY: `token` is live, `buffer` is 8-byte aligned and holds a
+        // `TOKEN_USER` followed by its SID, and outlives the call; `returned`
+        // is a valid out pointer.
         unsafe {
             GetTokenInformation(
                 token.raw(),
                 TokenUser,
                 Some(buffer.as_mut_ptr().cast()),
-                buffer.len() as u32,
+                (buffer.len() * size_of::<u64>()) as u32,
                 &mut returned,
             )
         }
@@ -959,25 +1039,37 @@ mod tests {
     }
 
     /// Read a metadata file back the way the shell does.
-    fn read_metadata(path: &Path) -> (u64, i64, String) {
-        let bytes = std::fs::read(path).expect("read metadata");
-        assert_eq!(&bytes[..8], &2u64.to_le_bytes(), "format version 2");
-        let size = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-        let time = i64::from_le_bytes(bytes[16..24].try_into().unwrap());
-        let units = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
-        let path_units: Vec<u16> = bytes[28..]
+    fn parse_metadata(bytes: &[u8]) -> Option<(u64, i64, String)> {
+        if bytes.len() < 28 || bytes[..8] != 2u64.to_le_bytes() {
+            return None;
+        }
+        let size = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+        let time = i64::from_le_bytes(bytes[16..24].try_into().ok()?);
+        let units = u32::from_le_bytes(bytes[24..28].try_into().ok()?) as usize;
+        if units == 0 {
+            return None;
+        }
+        let end = 28usize.checked_add(units.checked_mul(2)?)?;
+        let path_units: Vec<u16> = bytes
+            .get(28..end)?
             .as_chunks::<2>()
             .0
             .iter()
             .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
             .collect();
-        assert_eq!(path_units.len(), units, "the length covers the whole path");
-        assert_eq!(path_units.last(), Some(&0), "the path is terminated");
-        (
+        if path_units.len() != units || path_units.last() != Some(&0) {
+            return None;
+        }
+        Some((
             size,
             time,
             String::from_utf16_lossy(&path_units[..units - 1]),
-        )
+        ))
+    }
+
+    fn read_metadata(path: &Path) -> (u64, i64, String) {
+        let bytes = std::fs::read(path).expect("read metadata");
+        parse_metadata(&bytes).expect("valid format version 2 metadata")
     }
 
     /// The metadata written for `original`, with the item it describes.
@@ -987,13 +1079,23 @@ mod tests {
         for entry in std::fs::read_dir(&bin.path).expect("list the bin folder") {
             let entry = entry.expect("entry");
             let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(suffix) = name.strip_prefix(METADATA_PREFIX) {
-                if read_metadata(&entry.path()).2.to_lowercase() == expected {
-                    found = Some((
-                        entry.path(),
-                        bin.path.join(format!("{DATA_PREFIX}{suffix}")),
-                    ));
-                }
+            let Some(suffix) = name.strip_prefix(METADATA_PREFIX) else {
+                continue;
+            };
+            if suffix.len() != NAME_LENGTH {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            let Some((_, _, path)) = parse_metadata(&bytes) else {
+                continue;
+            };
+            if path.to_lowercase() == expected {
+                found = Some((
+                    entry.path(),
+                    bin.path.join(format!("{DATA_PREFIX}{suffix}")),
+                ));
             }
         }
         found.unwrap_or_else(|| panic!("no metadata was written for {original}"))
@@ -1207,6 +1309,20 @@ mod tests {
 
         let bin = bin_folder_for(&dir);
         let (metadata, data) = metadata_for(&bin, &spelled);
+        let meta_name = metadata.file_name().unwrap().to_string_lossy().into_owned();
+        let data_name = data.file_name().unwrap().to_string_lossy().into_owned();
+        let suffix = meta_name
+            .strip_prefix("$I")
+            .expect("metadata uses the shell's $I prefix");
+        assert_eq!(suffix.len(), NAME_LENGTH, "standard six-character name");
+        assert_eq!(
+            data_name,
+            format!("$R{suffix}"),
+            "the data file shares the identifier"
+        );
+        assert!(suffix
+            .chars()
+            .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit()));
         let (size, time, original) = read_metadata(&metadata);
         assert_eq!(
             original, spelled,
@@ -1331,6 +1447,147 @@ mod tests {
         assert!(error.to_string().contains("S-1-1-0"), "{error}");
         drop(handle);
         std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_folder_where_everyone_may_add_files_is_not_strictly_private() {
+        let dir = fixture("private-add");
+        let granted = std::process::Command::new("icacls")
+            .arg(&dir)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)WD"])
+            .output()
+            .expect("icacls");
+        assert!(
+            granted.status.success(),
+            "grant Everyone write data: {}",
+            String::from_utf8_lossy(&granted.stderr)
+        );
+        let handle = open(&dir, READ_ATTRIBUTES | READ_CONTROL).expect("open the fixture");
+        let user = user_sid().expect("sid");
+        let error = verify_private(handle.raw(), user, true)
+            .expect_err("Everyone adding files must be refused for the user's bin folder");
+        assert!(error.to_string().contains("S-1-1-0"), "{error}");
+        drop(handle);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_collision_on_the_data_name_removes_the_metadata_and_keeps_the_original() {
+        let dir = fixture("collision");
+        let file = dir.join("keep.txt");
+        std::fs::write(&file, b"keep").expect("file");
+        let pinned = pin(&file).expect("pin");
+        let bin = bin_folder_for(&dir);
+        let original = pinned.original_path().expect("original path");
+        let suffix = "COLLID";
+        let occupied = bin.path.join(format!("{DATA_PREFIX}{suffix}"));
+        std::fs::write(&occupied, b"another item").expect("occupy the data name");
+
+        let error = recycle_into(&bin, &pinned, &original, 4, suffix)
+            .expect_err("an existing $R name must refuse the move");
+
+        assert!(
+            matches!(error, AttemptError::Collision(_)),
+            "a taken name is a collision the caller may retry"
+        );
+        let metadata = bin.path.join(format!("{METADATA_PREFIX}{suffix}"));
+        assert!(
+            !metadata.exists(),
+            "metadata for a failed move is removed again"
+        );
+        assert_eq!(
+            std::fs::read(&file).expect("original kept"),
+            b"keep",
+            "the original stays where it was"
+        );
+        assert_eq!(
+            std::fs::read(&occupied).expect("existing item kept"),
+            b"another item"
+        );
+        drop(pinned);
+        drop(bin);
+        std::fs::remove_file(&occupied).expect("cleanup data");
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn explorer_restores_a_recycled_file_to_its_original_place() {
+        let dir = fixture("explorer");
+        let name = format!("rbu-restore-{}.txt", unique_token());
+        let file = dir.join(&name);
+        std::fs::write(&file, b"restore me").expect("file");
+        let pinned = pin(&file).expect("pin");
+        let original = pinned.original_path().expect("original path");
+        drop(pinned);
+
+        assert_eq!(
+            Win32FileRemover
+                .remove(&file, DeleteMode::RecycleBin)
+                .expect("file recycled"),
+            RemoveOutcome::Recycled
+        );
+        assert!(!file.exists(), "gone from where it was");
+        let bin = bin_folder_for(&dir);
+        let (metadata, data) = metadata_for(&bin, &original);
+        assert!(data.is_file(), "the item is in the bin");
+        drop(bin);
+
+        let script = r#"
+$ErrorActionPreference = 'Stop'
+$name = $env:RBU_TEST_RESTORE_NAME
+$stem = $env:RBU_TEST_RESTORE_STEM
+$shell = New-Object -ComObject Shell.Application
+$bin = $shell.Namespace(10)
+$item = @($bin.Items()) | Where-Object { $_.Name -ieq $name -or $_.Name -ieq $stem } | Select-Object -First 1
+if ($null -eq $item) { throw "recycled item not visible in the Recycle Bin namespace: $name" }
+$verb = @($item.Verbs()) | Where-Object { ($_.Name -replace '&', '').Trim() -ieq 'Restore' } | Select-Object -First 1
+if ($null -eq $verb) {
+    $verbs = (@($item.Verbs()) | ForEach-Object { $_.Name }) -join ', '
+    throw "no Restore verb on the recycled item; verbs: $verbs"
+}
+$verb.DoIt()
+"#;
+        let stem = name.strip_suffix(".txt").unwrap_or(&name);
+        let output = run_shell_script(script, &name, stem);
+        assert!(
+            output.status.success(),
+            "Explorer restore failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !file.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            file.exists(),
+            "Explorer did not restore the file to {}; bin metadata {} data {}",
+            file.display(),
+            metadata.display(),
+            data.display()
+        );
+        assert_eq!(std::fs::read(&file).expect("restored file"), b"restore me");
+
+        let _ = std::fs::remove_file(&metadata);
+        let _ = std::fs::remove_file(&data);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    fn run_shell_script(script: &str, item_name: &str, stem: &str) -> std::process::Output {
+        let command = |program: &str| {
+            std::process::Command::new(program)
+                .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+                .env("RBU_TEST_RESTORE_NAME", item_name)
+                .env("RBU_TEST_RESTORE_STEM", stem)
+                .output()
+        };
+        match command("powershell.exe") {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                command("pwsh").expect("run PowerShell for the Explorer restore check")
+            }
+            other => other.expect("run PowerShell for the Explorer restore check"),
+        }
     }
 
     #[test]

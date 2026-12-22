@@ -107,11 +107,16 @@ jobs:
           if ($install.ExitCode -ne 0) {
               throw "Free Pascal setup exited with $($install.ExitCode)."
           }
-          $fpc = Get-ChildItem 'C:\FPC' -Recurse -Filter fpc.exe |
+          $fpc = Get-ChildItem 'C:\FPC' -Recurse -Filter fpc.exe -ErrorAction SilentlyContinue |
               Where-Object { $_.DirectoryName -like '*x86_64-win64*' } | Select-Object -First 1
+          if (-not $fpc) {
+              $fpc = Get-ChildItem 'C:\FPC' -Recurse -Filter fpc.exe -ErrorAction SilentlyContinue |
+                  Select-Object -First 1
+          }
           if (-not $fpc) {
               throw 'fpc.exe was not installed.'
           }
+          Write-Host "Using Free Pascal at $($fpc.FullName)"
           $fpc.DirectoryName | Out-File $env:GITHUB_PATH -Append
 
       - name: PATH string-model tests

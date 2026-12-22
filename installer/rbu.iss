@@ -86,8 +86,8 @@ const
 
 { Inno Setup cannot report the type of a value, and a REG_SZ PATH must not
   quietly become REG_EXPAND_SZ, so the type is asked for directly. }
-function RegQueryValueExW(hKey: HKEY; lpValueName: String; lpReserved: DWORD;
-  var lpType: DWORD; lpData: Byte; var lpcbData: DWORD): Longint;
+function RegQueryValueExW(hKey: Integer; lpValueName: String; lpReserved: DWORD;
+  var lpType: DWORD; lpData: DWORD; var lpcbData: DWORD): Integer;
   external 'RegQueryValueExW@advapi32.dll stdcall';
 
 function HiveRootKey(Hive: Integer): Integer;
@@ -141,7 +141,8 @@ end;
   WantedHive is the hive that gets the entry: HKLM for an all-users install,
   HKCU otherwise, PathHiveNone when the task is unchecked or RBU is being
   uninstalled. The hive the installer does not want is only touched when its
-  own record says that an earlier RBU setup put the entry there. }
+  own record names the expected entry and PATH contains exactly one copy of
+  it; otherwise the PATH is left alone and a stale record is forgotten. }
 procedure UpdatePathHive(Hive: Integer; const SubKey, Entry: String;
   WantedHive: Integer);
 var
@@ -203,6 +204,11 @@ begin
           ForgetPathEntry(RootKey)
         else
           Log('Could not remove the RBU entry from PATH under ' + SubKey + '; its record is kept');
+      end;
+    paForget:
+      begin
+        Log('PATH under ' + SubKey + ' is ambiguous or the RBU record is stale; PATH is left alone and the record is forgotten');
+        ForgetPathEntry(RootKey);
       end;
   end;
 end;

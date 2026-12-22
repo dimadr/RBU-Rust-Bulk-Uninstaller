@@ -1,2 +1,6 @@
 /target/
 /dist/
+
+# Free Pascal build outputs from installer/tests
+installer/tests/*.exe
+installer/tests/*.o

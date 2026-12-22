@@ -98,6 +98,10 @@ begin
     'removing what is absent changes nothing');
   CheckEquals(RemovePathEntry('C:\a;;C:\b', AppDir), 'C:\a;;C:\b',
     'empty entries are left as they are');
+  Check(CountPathEntries('C:\a;c:\rbu\;C:\rbu;C:\b', 'C:\rbu') = 2,
+    'every spelling of a matching entry is counted');
+  Check(CountPathEntries('C:\a;C:\b', 'C:\rbu') = 0,
+    'an absent entry has count zero');
 
   { A fresh per-user install }
   FreshMachine(UserPath);
@@ -146,13 +150,27 @@ begin
   CheckEquals(States[PathHiveHKCU].RecordEntry, '',
     'update with the task unchecked: the record is forgotten');
 
-  { Duplicates of an owned entry }
+  { Duplicates of an owned entry are ambiguous, so nothing is removed }
   FreshMachine(UserPath);
   RunInstaller(PathHiveHKCU);
   States[PathHiveHKCU].Value := UserPath + ';' + AppDir + ';C:\other;' + AppDir;
   RunInstaller(PathHiveNone);
-  CheckEquals(States[PathHiveHKCU].Value, UserPath + ';C:\other',
-    'uninstall: every copy of an owned entry goes');
+  CheckEquals(States[PathHiveHKCU].Value,
+    UserPath + ';' + AppDir + ';C:\other;' + AppDir,
+    'uninstall: duplicate copies of an owned entry are left untouched');
+  CheckEquals(States[PathHiveHKCU].RecordEntry, '',
+    'uninstall: the record for ambiguous duplicates is forgotten');
+
+  { Duplicates in different spellings are still ambiguous }
+  FreshMachine(UserPath);
+  RunInstaller(PathHiveHKCU);
+  States[PathHiveHKCU].Value := UserPath + ';' + AppDir + ';' + AppDir + '\';
+  RunInstaller(PathHiveNone);
+  CheckEquals(States[PathHiveHKCU].Value,
+    UserPath + ';' + AppDir + ';' + AppDir + '\',
+    'uninstall: spelling variants of an owned entry are left untouched');
+  CheckEquals(States[PathHiveHKCU].RecordEntry, '',
+    'uninstall: the record for spelling-variant duplicates is forgotten');
 
   { A record whose entry the user removed by hand }
   FreshMachine(UserPath);
@@ -163,6 +181,25 @@ begin
     'a record without its entry changes nothing');
   CheckEquals(States[PathHiveHKCU].RecordEntry, '',
     'a record without its entry is forgotten');
+
+  { A record that names another path does not prove ownership }
+  FreshMachine(UserPath);
+  RunInstaller(PathHiveHKCU);
+  States[PathHiveHKCU].RecordEntry := 'C:\stale\RBU';
+  RunInstaller(PathHiveNone);
+  CheckEquals(States[PathHiveHKCU].Value, UserPath + ';' + AppDir,
+    'a mismatched record leaves the entry in PATH alone');
+  CheckEquals(States[PathHiveHKCU].RecordEntry, '',
+    'a mismatched record is forgotten');
+
+  { A stale record does not claim an entry the user already has }
+  FreshMachine(UserPath + ';' + AppDir);
+  States[PathHiveHKCU].RecordEntry := 'C:\stale\RBU';
+  RunInstaller(PathHiveHKCU);
+  CheckEquals(States[PathHiveHKCU].Value, UserPath + ';' + AppDir,
+    'a stale record does not claim an existing user entry');
+  CheckEquals(States[PathHiveHKCU].RecordEntry, '',
+    'the stale record is forgotten on a keep');
 
   { The install mode changes from per-user to all users }
   FreshMachine(UserPath);

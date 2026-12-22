@@ -229,6 +229,16 @@ mod tests {
                 temp.path().join(r"OneDrive\Documents"),
             )
             .with_path(
+                KnownFolder::Downloads,
+                temp.path().join(r"OneDrive\Downloads"),
+            )
+            .with_path(
+                KnownFolder::Pictures,
+                temp.path().join(r"OneDrive\Pictures"),
+            )
+            .with_path(KnownFolder::Videos, temp.path().join(r"OneDrive\Videos"))
+            .with_path(KnownFolder::Music, temp.path().join(r"OneDrive\Music"))
+            .with_path(
                 KnownFolder::StartupUser,
                 temp.path().join(r"OneDrive\Startup"),
             )
@@ -249,8 +259,19 @@ mod tests {
             Some(temp.path().join(r"OneDrive\Documents"))
         );
         assert_eq!(
+            paths.downloads,
+            Some(temp.path().join(r"OneDrive\Downloads"))
+        );
+        assert_eq!(paths.pictures, Some(temp.path().join(r"OneDrive\Pictures")));
+        assert_eq!(paths.videos, Some(temp.path().join(r"OneDrive\Videos")));
+        assert_eq!(paths.music, Some(temp.path().join(r"OneDrive\Music")));
+        assert_eq!(
             paths.startup_user,
             Some(temp.path().join(r"OneDrive\Startup"))
+        );
+        assert_eq!(
+            paths.startup_common,
+            Some(temp.path().join(r"ProgramData\Startup"))
         );
     }
 

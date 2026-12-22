@@ -741,7 +741,7 @@ mod tests {
             ("ſ", "S"),
             ("ẞ", "ß"),
             ("µ", "Μ"),
-            ("ꮰ", "Ꮀ"),
+            ("ꭰ", "Ꭰ"),
             ("K", "k"),
             ("Ω", "Ω"),
             ("Пример", "ПРИМЕР"),
@@ -762,7 +762,7 @@ mod tests {
     #[test]
     fn fold_case_is_idempotent_and_length_preserving() {
         for text in [
-            "ΕΛΛΑΣ ελλασ ſ ẞ µ ꮰ Пример",
+            "ΕΛΛΑΣ ελλασ ſ ẞ µ ꭰ Пример",
             "",
             "plain ASCII",
             "😀 İstanbul",

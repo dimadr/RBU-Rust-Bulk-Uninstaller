@@ -38,13 +38,13 @@ function Read-UserPath {
     }
 }
 
-function Set-UserPath([string]$Value, [Microsoft.Win32.RegistryValueKind]$Kind) {
+function Set-UserPath($Value, $Kind) {
     $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
     try {
         if ($null -eq $Value) {
             $key.DeleteValue('Path', $false)
         } else {
-            $key.SetValue('Path', $Value, $Kind)
+            $key.SetValue('Path', [string]$Value, [Microsoft.Win32.RegistryValueKind]$Kind)
         }
     } finally {
         $key.Close()
@@ -67,6 +67,15 @@ function Read-RecordEntry {
     }
     try {
         return $key.GetValue('PathEntry', $null)
+    } finally {
+        $key.Close()
+    }
+}
+
+function Write-RecordEntry([string]$Value) {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\RBU')
+    try {
+        $key.SetValue('PathEntry', $Value, [Microsoft.Win32.RegistryValueKind]::String)
     } finally {
         $key.Close()
     }
@@ -162,11 +171,23 @@ try {
     Uninstall-Rbu
     Assert-UserPath $keep 'String' 'uninstall after the entry is gone: the PATH stays as it is'
 
-    # 4. Duplicates of an owned entry all go.
+    # 4. Duplicates of an owned entry are ambiguous: nothing is removed and
+    #    the stale claim is forgotten.
+    Set-UserPath $keep ([Microsoft.Win32.RegistryValueKind]::String)
     Install-Rbu 'addtopath'
     Set-UserPath "$keep;$appDir;$other;$appDir" ([Microsoft.Win32.RegistryValueKind]::String)
     Uninstall-Rbu
-    Assert-UserPath "$keep;$other" 'String' 'uninstall: every copy of an owned entry goes'
+    Assert-UserPath "$keep;$appDir;$other;$appDir" 'String' 'uninstall: duplicate copies of an owned entry are left untouched'
+    Assert-True ($null -eq (Read-RecordEntry)) 'uninstall: the ambiguous record is forgotten'
+
+    # 5. A record naming another path does not prove ownership.
+    Set-UserPath $keep ([Microsoft.Win32.RegistryValueKind]::String)
+    Install-Rbu 'addtopath'
+    Assert-UserPath "$keep;$appDir" 'String' 'fifth install: the folder is appended again'
+    Write-RecordEntry 'C:\rbu-path-test-stale'
+    Uninstall-Rbu
+    Assert-UserPath "$keep;$appDir" 'String' 'uninstall: a mismatched record leaves the entry in PATH alone'
+    Assert-True ($null -eq (Read-RecordEntry)) 'uninstall: a mismatched record is forgotten'
 
     Write-Host 'The installer PATH checks passed.'
 } catch {
