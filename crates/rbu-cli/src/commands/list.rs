@@ -225,14 +225,17 @@ mod tests {
     fn a_filter_matches_in_any_case_in_any_alphabet() {
         let greek = app("sisyphos", "ΣΊΣΥΦΟΣ Editors");
         let cyrillic = app("demo", "Пример приложения");
+        let german = app("strasse", "Straße Tools");
         let turkish = app("diyar", "Diyarbakır SDK");
         for (app, query) in [
             (&greek, "σίσυφος"),
-            (&greek, "Σισυφος"),
+            (&greek, "ΣΊΣΥΦΟΣ"),
+            (&greek, "ΊΣΥΦΟΣ edi"),
             (&cyrillic, "ПРИМЕР"),
             (&cyrillic, "приложЕНИЯ"),
-            (&turkish, "DIYARBAKIR"),
-            (&turkish, "sdk"),
+            (&german, "STRAßE"),
+            (&german, "straße TOOLS"),
+            (&turkish, "DIYARBAKıR"),
         ] {
             assert!(
                 keep_app(app, &args(), &MissingFileSystem, &fold_case(query)),
@@ -242,6 +245,15 @@ mod tests {
         }
         assert!(!keep_app(&cyrillic, &args(), &MissingFileSystem, "примера"));
         assert!(!keep_app(&greek, &args(), &MissingFileSystem, "editors 2"));
+        // Folding is Unicode's default one, not Turkic: accents stay and the
+        // dotless ı is not the dotted i.
+        assert!(!keep_app(&greek, &args(), &MissingFileSystem, "σισυφος"));
+        assert!(!keep_app(
+            &turkish,
+            &args(),
+            &MissingFileSystem,
+            "diyarbakir"
+        ));
     }
 
     #[test]

@@ -649,7 +649,10 @@ mod tests {
         let mut other = app("b");
         other.display_name = "Same App".into();
         let apps = vec![both, other];
-        let preset = rbu_core::parse_preset_json(r#"{"apps":["Same App"]}"#).expect("preset");
+        // A reference by name alone fits both installations.
+        let preset =
+            rbu_core::parse_preset_json(r#"{"version":1,"apps":[{"id":"","name":"Same App"}]}"#)
+                .expect("preset");
         let resolution = rbu_core::resolve_preset(&preset, &apps);
         let problem = check_preset(&resolution).expect_err("two apps share the name");
         assert_eq!(
@@ -667,10 +670,21 @@ mod tests {
 
     #[test]
     fn an_exact_id_resolves_where_a_name_would_be_ambiguous() {
-        let preset = rbu_core::parse_preset_json(r#"{"apps":["b"]}"#).expect("preset");
-        let apps = vec![app("a"), app("b")];
+        let mut both = app("a");
+        both.display_name = "Same App".into();
+        let mut other = app("b");
+        other.display_name = "Same App".into();
+        let apps = vec![both, other];
+        let preset =
+            rbu_core::parse_preset_json(r#"{"version":1,"apps":[{"id":"b","name":"Same App"}]}"#)
+                .expect("preset");
         let resolution = rbu_core::resolve_preset(&preset, &apps);
         check_preset(&resolution).expect("an exact id is never ambiguous");
+        assert_eq!(
+            resolution.selected,
+            vec![1],
+            "only the named id is selected"
+        );
     }
 
     #[test]

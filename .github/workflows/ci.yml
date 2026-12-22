@@ -34,7 +34,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked --target aarch64-pc-windows-msvc -- -D warnings
 
       - name: Test (x64)
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   arm64-test:
     runs-on: windows-11-arm
@@ -46,7 +46,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Test (ARM64)
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   package:
     strategy:
@@ -91,9 +91,18 @@ jobs:
       - name: Install Free Pascal
         shell: pwsh
         run: |
-          $ProgressPreference = 'SilentlyContinue'
+          $expected = '9942A8E709704E0F0AB78818D13FE6D6191B49C2244FECAB1666556DEDF00332'
           $setup = Join-Path $env:RUNNER_TEMP 'fpc-setup.exe'
-          Invoke-WebRequest -Uri 'https://downloads.sourceforge.net/project/freepascal/Win32/3.2.4/fpc-3.2.4.win32.and.win64.exe' -OutFile $setup
+          curl.exe -L --fail --retry 3 --retry-delay 5 --silent --show-error `
+              'https://downloads.sourceforge.net/project/freepascal/Win32/3.2.4/fpc-3.2.4.win32.and.win64.exe' `
+              --output $setup
+          if ($LASTEXITCODE -ne 0) {
+              throw 'The Free Pascal installer could not be downloaded.'
+          }
+          $actual = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash
+          if ($actual -ne $expected) {
+              throw "Unexpected Free Pascal installer: SHA256 $actual."
+          }
           $install = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="C:\FPC"' -Wait -PassThru
           if ($install.ExitCode -ne 0) {
               throw "Free Pascal setup exited with $($install.ExitCode)."
