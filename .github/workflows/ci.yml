@@ -122,7 +122,7 @@ jobs:
       - name: PATH string-model tests
         shell: pwsh
         run: |
-          fpc -B -oinstaller/tests/path_logic_test.exe installer/tests/path_logic_test.pas
+          fpc -B -FEinstaller/tests installer/tests/path_logic_test.pas
           if ($LASTEXITCODE -ne 0) {
               throw 'The PATH model tests did not compile.'
           }

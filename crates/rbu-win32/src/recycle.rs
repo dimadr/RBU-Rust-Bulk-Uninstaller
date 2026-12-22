@@ -32,7 +32,8 @@ use rbu_core::staging::unique_token;
 use rbu_core::util::normalize_path_key;
 use windows::core::{Error as CoreError, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, LocalFree, ERROR_ACCESS_DENIED, ERROR_SUCCESS, HANDLE, HLOCAL,
+    CloseHandle, LocalFree, RtlNtStatusToDosError, ERROR_ACCESS_DENIED, ERROR_SUCCESS, HANDLE,
+    HLOCAL, NTSTATUS,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
@@ -44,7 +45,7 @@ use windows::Win32::Security::{
     PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateDirectoryW, CreateFileW, FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo,
+    CreateDirectoryW, CreateFileW, FileDispositionInfo, FileDispositionInfoEx,
     GetFileInformationByHandle, GetFinalPathNameByHandleW, SetFileInformationByHandle,
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
@@ -55,8 +56,27 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::IO::IO_STATUS_BLOCK;
 
 use crate::error::Win32Error;
+
+/// `FileRenameInformation`, the native rename information class.
+const FILE_RENAME_INFORMATION: i32 = 10;
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    /// Renames the object behind `file_handle`, resolving a relative name
+    /// against `RootDirectory`. The Win32 wrapper `SetFileInformationByHandle`
+    /// reinterprets `FileName` as a DOS path instead, so a relative name with a
+    /// directory handle is rejected there as `ERROR_INVALID_PARAMETER`.
+    fn NtSetInformationFile(
+        file_handle: HANDLE,
+        io_status_block: *mut IO_STATUS_BLOCK,
+        file_information: *const c_void,
+        length: u32,
+        file_information_class: i32,
+    ) -> NTSTATUS;
+}
 
 /// Deletes through handles; see the module notes.
 #[derive(Debug, Default, Clone, Copy)]
@@ -791,13 +811,15 @@ fn rename_into(handle: HANDLE, directory: HANDLE, name: &str) -> Result<(), Win3
     let name_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
     let root_offset = std::mem::offset_of!(FILE_RENAME_INFO, RootDirectory);
     let length_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileNameLength);
-    let length = size_of::<FILE_RENAME_INFO>() + name.len() * 2;
+    // The header, the name, and a NUL terminator all fit in the buffer.
+    let length = name_offset + (name.len() + 1) * 2;
     let mut buffer = vec![0u64; length.div_ceil(8)];
     let base = buffer.as_mut_ptr().cast::<u8>();
-    // SAFETY: `buffer` is 8-byte aligned and holds at least `length` bytes.
-    // The struct has `FileName[1]`, so `size_of` already leaves room for the
-    // first unit; the rest of the name and the NUL terminator stay inside the
-    // allocation, and `ReplaceIfExists` is zero so nothing is overwritten.
+    // SAFETY: `buffer` is 8-byte aligned and holds at least `length` bytes;
+    // every write stays inside its field, `FileNameLength` excludes the NUL
+    // that the zeroed buffer supplies after the name, and `ReplaceIfExists`
+    // is zero so nothing is overwritten. `handle` is live with `DELETE`, and
+    // `directory` is the open, verified bin folder.
     unsafe {
         base.cast::<u32>().write_unaligned(0);
         base.add(root_offset)
@@ -811,8 +833,20 @@ fn rename_into(handle: HANDLE, directory: HANDLE, name: &str) -> Result<(), Win3
             base.add(name_offset).cast::<u16>(),
             name.len(),
         );
-        SetFileInformationByHandle(handle, FileRenameInfo, base as *const c_void, length as u32)
-    }?;
+        let mut status_block = IO_STATUS_BLOCK::default();
+        let status = NtSetInformationFile(
+            handle,
+            &mut status_block,
+            base.cast::<c_void>(),
+            length as u32,
+            FILE_RENAME_INFORMATION,
+        );
+        if status.is_err() {
+            // SAFETY: a plain status-to-error conversion with no preconditions.
+            let code = RtlNtStatusToDosError(status);
+            return Err(Win32Error::windows(code as i32));
+        }
+    }
     Ok(())
 }
 

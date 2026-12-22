@@ -925,10 +925,10 @@ mod tests {
 
     /// Create `root\name` as a registry symbolic link to `target`.
     fn create_symbolic_link(root: &RegistryKey, name: &str, target: &str) {
-        use windows::Win32::System::Registry::KEY_ALL_ACCESS;
+        use windows::Win32::System::Registry::{KEY_ALL_ACCESS, KEY_CREATE_LINK};
 
-        let parent =
-            open_chain(root, KEY_CREATE_SUB_KEY | KEY_QUERY_VALUE).expect("open the scratch root");
+        let parent = open_chain(root, KEY_CREATE_SUB_KEY | KEY_CREATE_LINK | KEY_QUERY_VALUE)
+            .expect("open the scratch root");
         let mut link = HKEY::default();
         // SAFETY: `parent` is a live key handle, `name` is null-terminated for
         // the call and `link` is a valid out pointer. `REG_OPTION_CREATE_LINK`
@@ -948,6 +948,11 @@ mod tests {
         };
         assert_eq!(result, ERROR_SUCCESS, "create the link key");
         let link = OwnedHkey(link);
+        // A `REG_LINK` value is the raw target path: no NUL terminator.
+        let mut target_bytes = Vec::with_capacity(target.len() * 2);
+        for unit in target.encode_utf16() {
+            target_bytes.extend_from_slice(&unit.to_le_bytes());
+        }
         // SAFETY: `link` is the freshly created link key with full access and
         // the value bytes stay alive for the call.
         let result = unsafe {
@@ -956,7 +961,7 @@ mod tests {
                 PCWSTR(to_wide("SymbolicLinkValue").as_ptr()),
                 None,
                 REG_LINK,
-                Some(utf16_bytes(target).as_slice()),
+                Some(target_bytes.as_slice()),
             )
         };
         assert_eq!(result, ERROR_SUCCESS, "point the link at its target");
