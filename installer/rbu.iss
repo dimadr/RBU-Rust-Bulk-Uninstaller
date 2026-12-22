@@ -72,161 +72,161 @@ Name: "{autodesktop}\RBU - Rust Bulk Uninstaller"; Filename: "{app}\rbu-gui.exe"
 Filename: "{app}\rbu-gui.exe"; Description: "Launch RBU"; Flags: nowait postinstall skipifsilent
 
 [Code]
+{ The PATH string logic lives in its own file so that Free Pascal can compile
+  the same source for the model tests in installer/tests. }
+#include "path_logic.inc"
+
 const
   EnvironmentKeyHKCU = 'Environment';
   EnvironmentKeyHKLM = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+  { In the hive itself, the installer remembers the PATH entry it added there. }
+  PathRecordKey = 'Software\RBU';
+  REG_SZ = 1;
+  REG_EXPAND_SZ = 2;
 
-function NormalizePathEntry(const Entry: String): String;
-var
-  Value: String;
+{ Inno Setup cannot report the type of a value, and a REG_SZ PATH must not
+  quietly become REG_EXPAND_SZ, so the type is asked for directly. }
+function RegQueryValueExW(hKey: HKEY; lpValueName: String; lpReserved: DWORD;
+  var lpType: DWORD; lpData: Byte; var lpcbData: DWORD): Longint;
+  external 'RegQueryValueExW@advapi32.dll stdcall';
+
+function HiveRootKey(Hive: Integer): Integer;
 begin
-  Value := Trim(Entry);
-  if Length(Value) >= 2 then
-    if (Value[1] = '"') and (Value[Length(Value)] = '"') then
-      Value := Copy(Value, 2, Length(Value) - 2);
-  Result := RemoveBackslashUnlessRoot(Value);
-end;
-
-function SamePathEntry(const A, B: String): Boolean;
-begin
-  Result := CompareText(NormalizePathEntry(A), NormalizePathEntry(B)) = 0;
-end;
-
-function PathContains(const Value, Entry: String): Boolean;
-var
-  Rest, Item: String;
-  Separator: Integer;
-begin
-  Result := False;
-  Rest := Value;
-  while True do
-  begin
-    Separator := Pos(';', Rest);
-    if Separator > 0 then
-    begin
-      Item := Copy(Rest, 1, Separator - 1);
-      Delete(Rest, 1, Separator);
-    end
-    else
-    begin
-      Item := Rest;
-      Rest := '';
-    end;
-
-    if SamePathEntry(Item, Entry) then
-    begin
-      Result := True;
-      Exit;
-    end;
-
-    if Separator = 0 then
-      Break;
-  end;
-end;
-
-function AddPathEntry(const Value, Entry: String): String;
-begin
-  if PathContains(Value, Entry) then
-    Result := Value
-  else if Value = '' then
-    Result := Entry
-  else if Value[Length(Value)] = ';' then
-    Result := Value + Entry
+  if Hive = PathHiveHKLM then
+    Result := HKLM
   else
-    Result := Value + ';' + Entry;
+    Result := HKCU;
 end;
 
-function RemovePathEntry(const Value, Entry: String): String;
+{ The type of the PATH value: REG_SZ, REG_EXPAND_SZ, or 0 when there is none. }
+function PathValueType(RootKey: Integer; const SubKey: String): DWORD;
 var
-  Rest, Item, Remaining: String;
-  Separator: Integer;
-  HasItem: Boolean;
+  Kind, Size: DWORD;
 begin
-  Rest := Value;
-  Remaining := '';
-  HasItem := False;
-  while True do
-  begin
-    Separator := Pos(';', Rest);
-    if Separator > 0 then
-    begin
-      Item := Copy(Rest, 1, Separator - 1);
-      Delete(Rest, 1, Separator);
-    end
-    else
-    begin
-      Item := Rest;
-      Rest := '';
-    end;
-
-    if not SamePathEntry(Item, Entry) then
-    begin
-      if HasItem then
-        Remaining := Remaining + ';';
-      Remaining := Remaining + Item;
-      HasItem := True;
-    end;
-
-    if Separator = 0 then
-      Break;
-  end;
-  Result := Remaining;
-end;
-
-procedure UpdatePath(const RootKey: Integer; const SubKey: String; const Entry: String; const Add: Boolean);
-var
-  Value, NewValue: String;
-begin
-  if not RegQueryStringValue(RootKey, SubKey, 'Path', Value) then
-    Value := '';
-
-  if Add then
-    NewValue := AddPathEntry(Value, Entry)
+  Kind := 0;
+  Size := 0;
+  if RegQueryValueExW(RootKey, 'Path', 0, Kind, 0, Size) = 0 then
+    Result := Kind
   else
-    NewValue := RemovePathEntry(Value, Entry);
+    Result := 0;
+end;
 
-  if NewValue = Value then
-    Exit;
+{ Write PATH back in the type it had; a value that did not exist is created expanded. }
+function WritePathValue(RootKey: Integer; const SubKey, Value: String;
+  ValueType: DWORD): Boolean;
+begin
+  if ValueType = REG_SZ then
+    Result := RegWriteStringValue(RootKey, SubKey, 'Path', Value)
+  else
+    Result := RegWriteExpandStringValue(RootKey, SubKey, 'Path', Value);
+end;
 
-  if NewValue = '' then
+procedure RememberPathEntry(RootKey: Integer; const Entry, ValueAfter: String);
+begin
+  if RegWriteStringValue(RootKey, PathRecordKey, 'PathEntry', Entry) then
+    RegWriteStringValue(RootKey, PathRecordKey, 'PathValueAfter', ValueAfter)
+  else
+    Log('Could not record the PATH entry under ' + PathRecordKey);
+end;
+
+procedure ForgetPathEntry(RootKey: Integer);
+begin
+  RegDeleteValue(RootKey, PathRecordKey, 'PathEntry');
+  RegDeleteValue(RootKey, PathRecordKey, 'PathValueAfter');
+  RegDeleteKeyIfEmpty(RootKey, PathRecordKey);
+end;
+
+{ Bring the PATH of one hive in line with what the user asked for.
+
+  WantedHive is the hive that gets the entry: HKLM for an all-users install,
+  HKCU otherwise, PathHiveNone when the task is unchecked or RBU is being
+  uninstalled. The hive the installer does not want is only touched when its
+  own record says that an earlier RBU setup put the entry there. }
+procedure UpdatePathHive(Hive: Integer; const SubKey, Entry: String;
+  WantedHive: Integer);
+var
+  RootKey: Integer;
+  ValueType: DWORD;
+  State: TPathHiveState;
+  PathValue, RecordEntry, ValueAfter: String;
+  Action: TPathAction;
+  Written: Boolean;
+begin
+  RootKey := HiveRootKey(Hive);
+  ValueType := PathValueType(RootKey, SubKey);
+  if (ValueType <> 0) and (ValueType <> REG_SZ) and (ValueType <> REG_EXPAND_SZ) then
   begin
-    if RootKey = HKCU then
-      RegDeleteValue(HKCU, SubKey, 'Path')
-    else if not RegWriteExpandStringValue(HKLM, SubKey, 'Path', '') then
-      Log('Could not clear PATH under ' + SubKey);
+    Log('PATH under ' + SubKey + ' is not a string; RBU leaves it alone');
     Exit;
   end;
 
-  if not RegWriteExpandStringValue(RootKey, SubKey, 'Path', NewValue) then
-    Log('Could not update PATH under ' + SubKey);
+  PathValue := '';
+  RegQueryStringValue(RootKey, SubKey, 'Path', PathValue);
+  RecordEntry := '';
+  RegQueryStringValue(RootKey, PathRecordKey, 'PathEntry', RecordEntry);
+  ValueAfter := '';
+  RegQueryStringValue(RootKey, PathRecordKey, 'PathValueAfter', ValueAfter);
+
+  State.Value := PathValue;
+  State.RecordEntry := RecordEntry;
+  Action := PlanPathHive(Hive, State, Entry, WantedHive);
+  if not ApplyPathAction(State, Action, Entry) then
+    Exit;
+
+  case Action of
+    paAdd:
+      begin
+        if not WritePathValue(RootKey, SubKey, State.Value, ValueType) then
+        begin
+          Log('Could not add ' + Entry + ' to PATH under ' + SubKey);
+          Exit;
+        end;
+        RememberPathEntry(RootKey, Entry, State.Value);
+      end;
+    paRemove:
+      begin
+        if (ValueAfter <> '') and (ValueAfter <> PathValue) then
+          Log('PATH under ' + SubKey + ' changed since RBU was installed; only the RBU entry is removed');
+        if ValueType = 0 then
+          Written := True
+        else if State.Value = '' then
+        begin
+          { Windows keeps no empty user PATH; the system one stays, empty. }
+          if Hive = PathHiveHKCU then
+            Written := RegDeleteValue(RootKey, SubKey, 'Path')
+          else
+            Written := WritePathValue(RootKey, SubKey, '', ValueType);
+        end
+        else
+          Written := WritePathValue(RootKey, SubKey, State.Value, ValueType);
+        if Written then
+          ForgetPathEntry(RootKey)
+        else
+          Log('Could not remove the RBU entry from PATH under ' + SubKey + '; its record is kept');
+      end;
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Entry: String;
+  WantedHive: Integer;
 begin
   if CurStep <> ssPostInstall then
     Exit;
 
   Entry := ExpandConstant('{app}');
+  WantedHive := PathHiveNone;
   if WizardIsTaskSelected('addtopath') then
   begin
     if IsAdminInstallMode then
-    begin
-      UpdatePath(HKLM, EnvironmentKeyHKLM, Entry, True);
-      UpdatePath(HKCU, EnvironmentKeyHKCU, Entry, False);
-    end
+      WantedHive := PathHiveHKLM
     else
-    begin
-      UpdatePath(HKCU, EnvironmentKeyHKCU, Entry, True);
-      UpdatePath(HKLM, EnvironmentKeyHKLM, Entry, False);
-    end;
-  end
-  else
-  begin
-    UpdatePath(HKCU, EnvironmentKeyHKCU, Entry, False);
-    UpdatePath(HKLM, EnvironmentKeyHKLM, Entry, False);
+      WantedHive := PathHiveHKCU;
   end;
+
+  UpdatePathHive(PathHiveHKCU, EnvironmentKeyHKCU, Entry, WantedHive);
+  UpdatePathHive(PathHiveHKLM, EnvironmentKeyHKLM, Entry, WantedHive);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -237,6 +237,6 @@ begin
     Exit;
 
   Entry := ExpandConstant('{app}');
-  UpdatePath(HKCU, EnvironmentKeyHKCU, Entry, False);
-  UpdatePath(HKLM, EnvironmentKeyHKLM, Entry, False);
+  UpdatePathHive(PathHiveHKCU, EnvironmentKeyHKCU, Entry, PathHiveNone);
+  UpdatePathHive(PathHiveHKLM, EnvironmentKeyHKLM, Entry, PathHiveNone);
 end;
