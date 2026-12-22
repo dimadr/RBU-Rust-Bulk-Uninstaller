@@ -36,6 +36,9 @@ https://github.com/user-attachments/assets/6d4133b4-62cc-4216-a092-bf14dd74c99d
 
 - **Starts unelevated** by design—elevate only when removing all-users apps, HKLM keys, or creating restore points.
 - **Backups & Recycle Bin:** Registry keys are always exported to `.reg` backups before deletion, and files go to the Recycle Bin by default.
+- **Recycle Bin or nothing:** Leftover files are recycled on their own volume with a real, restorable entry. What cannot be recycled safely — network shares, volumes without `$RECYCLE.BIN`, reparse points (junctions and symlinks) and anything behind them — is refused and reported, never deleted permanently instead. Deleting on reboot (`--schedule-reboot-delete`) is disabled.
+- **Registry and uninstallers:** Registry keys are removed through handles that follow no symbolic link; a `REG_LINK` inside a tree stops the removal. An uninstaller given as a bare name (`uninstall.exe`) is started only from the Windows directory or from the folder of the package manager that owns the entry, never from the current directory or an arbitrary `PATH` folder.
+- **Installer and `PATH`:** The installer records the `PATH` entry it added and the hive it added it to, and only ever removes that entry. Entries you added yourself are left alone, including on update and uninstall.
 - **Hard guardrails:** System-path denylist, shared-leftover protection, generic-name guards, and strict Force Uninstall blocks for Protected, system, Store/AppX, game-launcher, MSI, and system-root entries.
 - **Memory safety:** `rbu-core`, `rbu-cli`, and `rbu-gui` enforce `#![forbid(unsafe_code)]`; all Win32/WinRT FFI is isolated in `rbu-win32`.
 
@@ -97,7 +100,10 @@ rbu restore-point create --description "before cleanup"
 rbu update --check
 ```
 
-**Exit codes:** `0` success · `1` failure/aborted · `2` usage error · `3` partial success · `4` reboot required.
+**Exit codes:** `0` success · `1` failure/aborted · `2` usage error · `3` partial success — also when a `.rbul` preset does not resolve completely, in `--dry-run` included · `4` reboot required.
+
+> [!NOTE]
+> `--schedule-reboot-delete` is refused with a usage error in this build; leftovers held open by a running process are skipped and listed instead. `export` to `.csv` holds the application list only — provider failures are printed as warnings and kept in `.json` exports.
 
 ## Building from Source
 
@@ -117,6 +123,8 @@ Binaries are written to `target\release\rbu-gui.exe` and `target\release\rbu.exe
 .\scripts\package.ps1 -Target x86_64-pc-windows-msvc
 .\scripts\build-installer.ps1 -Target x86_64-pc-windows-msvc
 ```
+
+The `PATH` logic of the installer is plain Pascal in `installer\path_logic.inc`, shared with string-model tests that need [Free Pascal](https://www.freepascal.org/): `fpc -B installer\tests\path_logic_test.pas` followed by `installer\tests\path_logic_test.exe`. `.\scripts\test-installer.ps1 -Installer <setup.exe>` installs, updates and uninstalls silently and checks `PATH` around each step (run it on a disposable account).
 
 ---
 
