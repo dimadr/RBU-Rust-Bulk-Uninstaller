@@ -51,6 +51,16 @@ pub struct CommandSpec {
     /// Additional environment variables for the launched process only.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// The only folders a bare [`Self::program`] may be started from, besides
+    /// the Windows directory.
+    ///
+    /// `None` keeps the plain search order (`%SystemRoot%\System32`, then
+    /// `PATH`) for commands the user wrote themselves. An uninstall string
+    /// carries `Some`: a name such as `winget` is only trusted where the
+    /// application, or the package manager that owns the entry, actually
+    /// installed it — never wherever `PATH` happens to point.
+    #[serde(default)]
+    pub owner_roots: Option<Vec<PathBuf>>,
 }
 
 impl CommandSpec {
@@ -60,6 +70,7 @@ impl CommandSpec {
             arguments: Vec::new(),
             working_directory: None,
             env: BTreeMap::new(),
+            owner_roots: None,
         };
         spec.push_arguments(parsed.arguments.clone());
         spec
@@ -171,6 +182,190 @@ pub fn uninstaller_executable(app: &AppEntry, fs: &dyn FileSystem) -> Option<Pat
     resolve_executable(app.uninstaller_command()?, fs)
 }
 
+/// Where the program token of a command line is going to be looked up.
+///
+/// Decided from the spelling alone, so it means the same on every host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramLocation {
+    /// `C:\dir\app.exe` or `\\server\share\app.exe`: run as written.
+    Absolute,
+    /// `app.exe`: looked up in `%SystemRoot%\System32`, then `PATH`.
+    Bare,
+    /// `dir\app.exe`, `.\app.exe`, `C:app.exe`, `\app.exe`: depends on the
+    /// current directory, or on the per-drive one.
+    Relative,
+}
+
+pub fn program_location(program: &Path) -> ProgramLocation {
+    let raw = program.to_string_lossy();
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return match bytes.get(2) {
+            Some(b'\\') | Some(b'/') => ProgramLocation::Absolute,
+            _ => ProgramLocation::Relative,
+        };
+    }
+    if let Some(after) = raw.strip_prefix(r"\\") {
+        return match after.split_once(['\\', '/']) {
+            // `\\server` alone is a relative root; `\\server\share` is not.
+            Some((server, rest)) if !server.is_empty() && !rest.is_empty() => {
+                ProgramLocation::Absolute
+            }
+            _ => ProgramLocation::Relative,
+        };
+    }
+    if raw.contains(['\\', '/']) {
+        return ProgramLocation::Relative;
+    }
+    ProgramLocation::Bare
+}
+
+/// The directories a bare program name is looked up in, in search order.
+///
+/// `%SystemRoot%\System32` comes first, as it does for the loader. Only
+/// absolute `PATH` entries spelled plainly take part, see
+/// [`search_directory_key`]: a relative entry would be resolved against
+/// whatever the current directory happens to be.
+pub fn program_search_directories(
+    windows_dir: Option<&Path>,
+    path: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    search_directories(
+        windows_dir,
+        path.into_iter().flat_map(std::env::split_paths),
+    )
+}
+
+/// [`program_search_directories`] over already split `PATH` entries.
+pub fn search_directories(
+    windows_dir: Option<&Path>,
+    path_entries: impl IntoIterator<Item = PathBuf>,
+) -> Vec<PathBuf> {
+    let mut directories = Vec::new();
+    if let Some(root) = windows_dir {
+        directories.push(Path::new(root).join("System32"));
+    }
+    directories.extend(
+        path_entries
+            .into_iter()
+            .filter(|entry| search_directory_key(entry).is_some()),
+    );
+    directories
+}
+
+/// Case-folded key of an absolute path that names exactly what it says.
+///
+/// `None` when the spelling needs interpreting before it is a path: a
+/// drive-relative `C:dir`, a root-relative `\dir`, a `.`/`..` segment, a
+/// verbatim `\\?\` prefix (which skips normalization, so a later `..` follows
+/// the real parent, not the spelled one), an alternate stream, or no root at
+/// all. Such entries never take part in a trust decision.
+pub fn search_directory_key(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy();
+    let bytes = raw.as_bytes();
+    if bytes.contains(&0) || bytes.contains(&b'"') || raw.starts_with(r"\\.\") {
+        return None;
+    }
+    let rooted = if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        matches!(bytes.get(2), Some(b'\\') | Some(b'/'))
+    } else {
+        // `\\server\share`, but never the verbatim `\\?\` namespace.
+        raw.starts_with(r"\\")
+            && !raw.starts_with(r"\\?\")
+            && matches!(raw[2..].split_once(['\\', '/']), Some((_, rest)) if !rest.is_empty())
+    };
+    if !rooted {
+        return None;
+    }
+    for segment in raw.split(['\\', '/']).skip(1) {
+        if segment == "." || segment == ".." || segment.contains(':') {
+            return None;
+        }
+    }
+    Some(crate::util::normalize_path_key(path))
+}
+
+/// Whether a bare program token is a plain file name, so that joining it to a
+/// search directory yields the path that will actually be opened.
+pub fn is_plain_program_name(program: &Path) -> bool {
+    let raw = program.to_string_lossy();
+    !raw.is_empty()
+        && !raw.contains(['\\', '/', ':', '"', '\0'])
+        && !raw.ends_with(['.', ' '])
+        && raw != "."
+        && raw != ".."
+}
+
+/// What a bare program name resolves to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BareProgram {
+    /// The first existing candidate, and one the command is allowed to run.
+    Trusted(PathBuf),
+    /// The first existing candidate lies outside every trusted folder.
+    Untrusted(PathBuf),
+    /// No search directory contains the name.
+    NotFound,
+}
+
+/// Find a bare program name, without letting `PATH` decide what gets run.
+///
+/// The candidates are tried in loader order. With `roots == None` the first
+/// existing one wins. With roots, it must also be inside `windows_dir` or one
+/// of them; otherwise the search stops right there instead of skipping ahead
+/// to a later match, which would quietly run a different program than the
+/// environment points at. `is_file` is the only filesystem access.
+pub fn resolve_bare_program(
+    program: &Path,
+    directories: &[PathBuf],
+    extensions: &[String],
+    roots: Option<&[PathBuf]>,
+    windows_dir: Option<&Path>,
+    is_file: impl Fn(&Path) -> bool,
+) -> BareProgram {
+    let unrestricted = roots.is_none();
+    let roots = roots.unwrap_or(&[]);
+    for name in candidate_names(program, extensions) {
+        for directory in directories {
+            let candidate = directory.join(&name);
+            if !is_file(&candidate) {
+                continue;
+            }
+            let trusted = unrestricted
+                || std::iter::once(windows_dir)
+                    .chain(roots.iter().map(|root| Some(root.as_path())))
+                    .filter_map(|root| root.and_then(search_directory_key))
+                    .any(|root| {
+                        search_directory_key(&candidate)
+                            .is_some_and(|key| crate::util::path_is_within(&key, &root))
+                    });
+            return if trusted {
+                BareProgram::Trusted(candidate)
+            } else {
+                BareProgram::Untrusted(candidate)
+            };
+        }
+    }
+    BareProgram::NotFound
+}
+
+/// Names to probe for a bare program: the exact name, then the `PATHEXT`
+/// expansions.
+///
+/// Synthesized WinGet/Scoop/Chocolatey commands (`winget uninstall ...`) carry
+/// no extension, so probing the bare name alone never finds `winget.exe` or
+/// `scoop.cmd`.
+pub fn candidate_names(program: &Path, extensions: &[String]) -> Vec<PathBuf> {
+    let mut names = vec![program.to_path_buf()];
+    if program.extension().is_none() {
+        for extension in extensions {
+            let mut name = program.as_os_str().to_owned();
+            name.push(extension);
+            names.push(PathBuf::from(name));
+        }
+    }
+    names
+}
+
 fn parse_quoted(expanded: &str, fs: &dyn FileSystem) -> ParsedCommand {
     let after_quote = &expanded[1..];
     if let Some(end) = after_quote.find('"') {
@@ -275,6 +470,7 @@ pub fn preview_with_override(
         arguments: Vec::new(),
         working_directory: None,
         env: BTreeMap::new(),
+        owner_roots: None,
     };
     spec.push_arguments(base_arguments(base_command, program));
     spec.push_arguments(overrides.iter().cloned());
@@ -512,6 +708,241 @@ pub fn quote_argument(argument: &str) -> String {
 mod tests {
     use super::*;
     use crate::test_support::InMemoryFileSystem;
+
+    fn exts() -> Vec<String> {
+        [".EXE", ".CMD"].iter().map(|ext| ext.to_string()).collect()
+    }
+
+    fn existing(paths: &[&str]) -> impl Fn(&Path) -> bool {
+        let known: Vec<String> = paths.iter().map(|path| path.to_ascii_lowercase()).collect();
+        move |path| {
+            known
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(&path.to_string_lossy()))
+        }
+    }
+
+    #[test]
+    fn program_location_follows_the_spelling_on_every_host() {
+        for absolute in [
+            r"C:\Demo\unins000.exe",
+            r"\\server\share\un.exe",
+            "c:/demo/un.exe",
+        ] {
+            assert_eq!(
+                program_location(Path::new(absolute)),
+                ProgramLocation::Absolute
+            );
+        }
+        for bare in ["winget", "msiexec.exe", "rundll32.exe"] {
+            assert_eq!(program_location(Path::new(bare)), ProgramLocation::Bare);
+        }
+        for relative in [
+            r"bin\uninstall.exe",
+            r".\uninstall.exe",
+            r"..\uninstall.exe",
+            r"C:uninstall.exe",
+            r"\uninstall.exe",
+            r"\\server",
+        ] {
+            assert_eq!(
+                program_location(Path::new(relative)),
+                ProgramLocation::Relative,
+                "{relative}"
+            );
+        }
+        assert!(!is_plain_program_name(Path::new("winget.exe:hidden")));
+        assert!(!is_plain_program_name(Path::new("winget.")));
+        assert!(!is_plain_program_name(Path::new("..")));
+        assert!(is_plain_program_name(Path::new("winget.exe")));
+    }
+
+    #[test]
+    fn search_directory_key_accepts_only_plain_absolute_paths() {
+        for plain in [
+            r"C:\Windows\System32",
+            r"c:\WINDOWS\system32\",
+            r"\\srv\share\bin",
+        ] {
+            assert!(search_directory_key(Path::new(plain)).is_some(), "{plain}");
+        }
+        for tricky in [
+            r"bin",
+            r".\bin",
+            r"C:bin",
+            r"C:\Windows\..\Users\u",
+            r"C:\Windows\.\System32",
+            r"\\?\C:\Windows\System32",
+            r"\\.\C:\Windows\System32",
+            r"C:\Windows\System32:stream",
+            r"\Windows",
+            r"\\srv",
+        ] {
+            assert!(
+                search_directory_key(Path::new(tricky)).is_none(),
+                "{tricky}"
+            );
+        }
+        assert_eq!(
+            search_directory_key(Path::new(r"C:\WINDOWS\System32\")).unwrap(),
+            search_directory_key(Path::new(r"c:\windows\system32")).unwrap()
+        );
+    }
+
+    #[test]
+    fn search_directories_start_with_system32_and_skip_unusable_path_entries() {
+        let entries = [
+            r"bin",
+            r".\Tools",
+            r"C:drive\relative",
+            r"\\?\C:\Verbatim",
+            r"C:\Windows\..\Users\demo",
+            r"C:\Program Files\Choco\bin",
+            r"C:\Tools\",
+        ]
+        .map(PathBuf::from);
+        let spelled: Vec<String> = search_directories(Some(Path::new(r"C:\Windows")), entries)
+            .iter()
+            .map(|d| d.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            spelled,
+            [
+                "C:\\Windows\\System32",
+                "C:\\Program Files\\Choco\\bin",
+                "C:\\Tools\\",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_untrusted_first_match_stops_the_search_instead_of_skipping_ahead() {
+        let directories = [
+            PathBuf::from(r"C:\Windows\System32"),
+            PathBuf::from(r"C:\Users\demo\AppData\Local\Microsoft\WindowsApps"),
+            PathBuf::from(r"C:\Users\demo\Downloads"),
+            PathBuf::from(r"C:\ProgramData\chocolatey\bin"),
+        ];
+        let exists = existing(&[
+            r"C:\Windows\System32\choco.exe",
+            r"C:\Users\demo\Downloads\choco.exe",
+            r"C:\ProgramData\chocolatey\bin\choco.exe",
+        ]);
+        let roots = [PathBuf::from(r"C:\ProgramData\chocolatey\bin")];
+        // System32 wins first, as it always did.
+        let windows = Path::new(r"C:\Windows");
+        assert_eq!(
+            resolve_bare_program(
+                Path::new("choco"),
+                &directories,
+                &exts(),
+                Some(&roots),
+                Some(windows),
+                &exists
+            ),
+            BareProgram::Trusted(PathBuf::from(r"C:\Windows\System32\choco.EXE"))
+        );
+
+        // Without the System32 copy, the planted copy is the first match. It is
+        // reported, and the real one further down `PATH` is never reached.
+        let without_system32 = &directories[1..];
+        let planted = PathBuf::from(r"C:\Users\demo\Downloads\choco.EXE");
+        assert_eq!(
+            resolve_bare_program(
+                Path::new("choco"),
+                without_system32,
+                &exts(),
+                Some(&roots),
+                Some(windows),
+                &exists
+            ),
+            BareProgram::Untrusted(planted.clone())
+        );
+        // The same layout without an ownership policy runs the planted copy.
+        assert_eq!(
+            resolve_bare_program(
+                Path::new("choco"),
+                without_system32,
+                &exts(),
+                None,
+                Some(windows),
+                &exists
+            ),
+            BareProgram::Trusted(planted.clone())
+        );
+        // An empty policy is the strictest one: nothing outside Windows.
+        assert_eq!(
+            resolve_bare_program(
+                Path::new("choco"),
+                without_system32,
+                &exts(),
+                Some(&[]),
+                Some(windows),
+                &exists
+            ),
+            BareProgram::Untrusted(planted)
+        );
+    }
+
+    #[test]
+    fn a_bare_name_is_trusted_inside_the_windows_directory_or_an_owner_root() {
+        let directories = [
+            PathBuf::from(r"C:\Windows\System32"),
+            PathBuf::from(r"C:\Users\demo\scoop\shims"),
+        ];
+        let roots = [PathBuf::from(r"C:\Users\demo\Scoop")];
+        let exists = existing(&[
+            r"C:\Windows\System32\msiexec.exe",
+            r"C:\Users\demo\scoop\shims\scoop.cmd",
+        ]);
+        let windows = Path::new(r"C:\WINDOWS");
+        assert_eq!(
+            resolve_bare_program(
+                Path::new("msiexec"),
+                &directories,
+                &exts(),
+                Some(&roots),
+                Some(windows),
+                &exists
+            ),
+            BareProgram::Trusted(PathBuf::from(r"C:\Windows\System32\msiexec.EXE"))
+        );
+        assert_eq!(
+            resolve_bare_program(
+                Path::new("scoop"),
+                &directories,
+                &exts(),
+                Some(&roots),
+                Some(windows),
+                &exists
+            ),
+            BareProgram::Trusted(PathBuf::from(r"C:\Users\demo\scoop\shims\scoop.CMD"))
+        );
+        // A spelling that only looks like the owner root is not inside it.
+        let lookalike = [PathBuf::from(r"C:\Users\demo\Scoop Data")];
+        assert_eq!(
+            resolve_bare_program(
+                Path::new("scoop"),
+                &directories,
+                &exts(),
+                Some(&lookalike),
+                Some(windows),
+                &exists
+            ),
+            BareProgram::Untrusted(PathBuf::from(r"C:\Users\demo\scoop\shims\scoop.CMD"))
+        );
+        assert_eq!(
+            resolve_bare_program(
+                Path::new("missing"),
+                &directories,
+                &exts(),
+                Some(&roots),
+                Some(windows),
+                &exists
+            ),
+            BareProgram::NotFound
+        );
+    }
 
     fn fs_with(paths: &[&str]) -> InMemoryFileSystem {
         let mut fs = InMemoryFileSystem::new();
@@ -783,6 +1214,7 @@ mod tests {
             arguments: Vec::new(),
             working_directory: None,
             env: BTreeMap::new(),
+            owner_roots: None,
         };
         spec.push_arguments(vec!["/S".into(), "_?=C:\\Program Files\\Demo".into()]);
         assert_eq!(

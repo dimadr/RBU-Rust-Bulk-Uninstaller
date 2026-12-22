@@ -132,6 +132,14 @@ impl FileSystem for AlwaysExists {
     fn read_prefix(&self, _path: &std::path::Path, _limit: usize) -> std::io::Result<Vec<u8>> {
         Ok(Vec::new())
     }
+
+    fn is_reparse_point(&self, _path: &std::path::Path) -> bool {
+        false
+    }
+
+    fn canonicalize(&self, path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+        Ok(path.to_path_buf())
+    }
 }
 
 struct CountingVerifier {

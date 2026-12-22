@@ -8,12 +8,21 @@ use std::sync::{Arc, Mutex};
 use rbu_core::junk::{CleanupEngine, CleanupOptions, CleanupStatus, JunkKind, JunkScanner};
 use rbu_core::model::{AppEntry, AppSource};
 use rbu_core::paths::SystemPaths;
+use rbu_core::ports::reg_type::{REG_BINARY, REG_DWORD, REG_MULTI_SZ, REG_QWORD, REG_SZ};
 use rbu_core::ports::{
     DeleteMode, FileRemover, FileWriter, RealFileSystem, RebootDeleteError, RebootDeleter,
-    RegistryData, RegistryError, RegistryHive, RegistryKey, RegistryReader, RegistryValue,
-    RegistryValueKind, RegistryView, RegistryWriter, RemoveError, RemoveOutcome, ShortcutError,
-    ShortcutResolver,
+    RegistryData, RegistryError, RegistryHive, RegistryKey, RegistryRawValue, RegistryReader,
+    RegistryValue, RegistryValueKind, RegistryView, RegistryWriter, RemoveError, RemoveOutcome,
+    ShortcutError, ShortcutResolver,
 };
+
+/// NUL-terminated UTF-16LE, the way the registry stores a string.
+fn utf16(text: &str) -> Vec<u8> {
+    text.encode_utf16()
+        .chain(Some(0))
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
 
 #[derive(Default)]
 struct MockRegistry {
@@ -55,6 +64,47 @@ impl RegistryReader for MockRegistry {
             .unwrap_or_default())
     }
 
+    fn raw_values(&self, key: &RegistryKey) -> Result<Vec<RegistryRawValue>, RegistryError> {
+        // These tests only shape the decoded view; the raw form is its
+        // canonical encoding.
+        Ok(self
+            .entries
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|values| {
+                values
+                    .iter()
+                    .map(|value| {
+                        let (kind, bytes) = match &value.data {
+                            RegistryData::String(text) => (REG_SZ, utf16(text)),
+                            RegistryData::Dword(number) => {
+                                (REG_DWORD, number.to_le_bytes().to_vec())
+                            }
+                            RegistryData::Qword(number) => {
+                                (REG_QWORD, number.to_le_bytes().to_vec())
+                            }
+                            RegistryData::MultiString(parts) => (
+                                REG_MULTI_SZ,
+                                parts
+                                    .iter()
+                                    .flat_map(|part| utf16(part))
+                                    .chain(Some(0))
+                                    .collect(),
+                            ),
+                            RegistryData::Binary(bytes) => (REG_BINARY, bytes.clone()),
+                        };
+                        RegistryRawValue {
+                            name: value.name.clone(),
+                            kind,
+                            bytes,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
     fn key_exists(&self, key: &RegistryKey) -> Result<bool, RegistryError> {
         Ok(self.entries.lock().unwrap().contains_key(key))
     }
@@ -82,12 +132,20 @@ impl FileWriter for MemoryWriter {
         Ok(())
     }
 
+    fn create_dir_new(&self, _path: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
+
     fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         self.files
             .lock()
             .unwrap()
             .insert(path.to_path_buf(), bytes.to_vec());
         Ok(())
+    }
+
+    fn write_new(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        self.write(path, bytes)
     }
 }
 
@@ -98,7 +156,15 @@ impl FileWriter for FailingWriter {
         Ok(())
     }
 
+    fn create_dir_new(&self, _path: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::other("disk full"))
+    }
+
     fn write(&self, _path: &Path, _bytes: &[u8]) -> std::io::Result<()> {
+        Err(std::io::Error::other("disk full"))
+    }
+
+    fn write_new(&self, _path: &Path, _bytes: &[u8]) -> std::io::Result<()> {
         Err(std::io::Error::other("disk full"))
     }
 }

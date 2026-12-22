@@ -271,7 +271,9 @@ pub use shortcut::Win32ShortcutResolver;
 pub use signature::Win32SignatureVerifier;
 pub use startup::{scheduled_task_location, scheduled_task_scope, Win32StartupStore};
 pub use update::{
-    cleanup_stale_update_temp, cleanup_stale_update_temp_in, installer_arguments, installer_launch,
-    launch_installer, launch_installer_checked, spawn_portable_update, InstallerLaunch,
-    StagingGuard, UpdateLaunchError,
+    cleanup_stale_machine_swaps, cleanup_stale_update_temp, cleanup_stale_update_temp_in,
+    installer_arguments, installer_launch, launch_installer, launch_installer_checked,
+    portable_swap_startup, prepare_portable_swap, take_swap_result, InstallerLaunch, StagingGuard,
+    Startup, SwapJournal, SwapResult, SwapState, UpdateLaunchError, PORTABLE_WAIT_SECONDS,
+    SWAP_PREFIX, SWAP_SWITCH, TEMP_PREFIX,
 };

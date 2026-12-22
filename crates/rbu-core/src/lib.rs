@@ -5,6 +5,7 @@
 //! This crate contains no platform-specific code. All operating-system access
 //! is expressed through the traits in [`ports`] and implemented by `rbu-win32`.
 
+mod case_fold;
 pub mod command;
 pub mod csv;
 pub mod dead_registry;
@@ -47,9 +48,10 @@ pub use dead_registry::{
 pub use engine::{DiscoveryEngine, DiscoveryOptions, DiscoverySources};
 pub use error::ProviderError;
 pub use export::{
-    app_id_list, csv_bytes, installer_name, json_bytes, parse_app_id_list, source_name,
+    app_id_list, csv_bytes, installer_name, json_bytes, parse_app_id_list, selection_report,
+    source_name,
 };
-pub use force::{force_eligibility, ForceIneligibility};
+pub use force::{force_eligibility, force_eligibility_with_paths, ForceIneligibility};
 pub use heuristics::InstallerHeuristics;
 pub use hooks::{run_hook, validate_hook, HookConfig, HookOutcome, HookPhase};
 pub use junk::{
@@ -61,17 +63,18 @@ pub use model::{
     ProviderFailure, QuietSupport,
 };
 pub use paths::{rbu_local_dir, SystemPaths};
+pub use ports::reg_type;
 pub use ports::{
     AppProvider, AppxPackageInfo, AppxPackageSource, DeleteMode, DirEntryInfo, DirEntryMeta,
     ElevationError, ElevationService, FileRemover, FileSystem, FileWriter, KnownFolder,
     KnownFolderError, KnownFolders, MsiProduct, MsiProductSource, RealFileSystem, RealFileWriter,
-    RegistryData, RegistryError, RegistryHive, RegistryKey, RegistryReader, RegistryValue,
-    RegistryValueKind, RegistryView, RegistryWriter, RemoveError, RemoveOutcome, RestorePointError,
-    RestorePointService, ShortcutError, ShortcutResolver, SignatureVerifier,
+    RegistryData, RegistryError, RegistryHive, RegistryKey, RegistryRawValue, RegistryReader,
+    RegistryValue, RegistryValueKind, RegistryView, RegistryWriter, RemoveError, RemoveOutcome,
+    RestorePointError, RestorePointService, ShortcutError, ShortcutResolver, SignatureVerifier,
 };
 pub use presets::{
-    parse_preset_json, resolve_preset, PresetApp, PresetFilters, PresetResolution, RbulPreset,
-    RBUL_VERSION,
+    parse_preset_json, resolve_preset, PresetAmbiguity, PresetApp, PresetFilters, PresetResolution,
+    RbulPreset, RBUL_VERSION,
 };
 pub use program_files::{
     ProgramFilesCandidate, ProgramFilesDeletion, ProgramFilesFailure, ProgramFilesReport,
@@ -88,7 +91,8 @@ pub use runner::{
     UninstallOptions, UninstallQueue,
 };
 pub use safety::{
-    CandidateRef, ConfidenceLevel, PathRole, RegistryRole, SafetyAssessment, SafetyEngine,
+    CandidateRef, ConfidenceLevel, PathProtection, PathRole, RegistryRole, SafetyAssessment,
+    SafetyEngine,
 };
 pub use size::{estimate_directory_size, SizeLimits};
 pub use startup::{

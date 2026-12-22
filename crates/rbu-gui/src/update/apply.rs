@@ -1,9 +1,7 @@
 //! Applying a verified update to the running copy.
 
-use std::fs;
-
-use rbu_core::update::{extract_zip, AssetKind};
-use rbu_win32::{StagingGuard, UpdateLaunchError};
+use rbu_core::update::AssetKind;
+use rbu_win32::UpdateLaunchError;
 
 use super::PreparedUpdate;
 
@@ -46,26 +44,22 @@ fn launch_portable(prepared: &PreparedUpdate, elevated: bool) -> Result<(), Stri
                 .to_owned(),
         );
     }
-    let staged = prepared.staged_dir();
-    let _ = fs::remove_dir_all(&staged);
-    // Guard only `staged`: on error the caller keeps `PreparedUpdate`
-    // (payload + temp_dir) for retry; on success the helper owns cleanup.
-    let staging_guard = StagingGuard::new(staged.clone());
-    fs::create_dir_all(&staged)
-        .map_err(|error| format!("could not create {}: {error}", staged.display()))?;
-    extract_zip(&prepared.payload, &staged)
-        .map_err(|error| format!("could not unpack the update archive: {error}"))?;
     let gui = prepared.target_dir.join("rbu-gui.exe");
-    rbu_win32::spawn_portable_update(
-        &staged,
+    // The helper is a copy of this binary that waits for this process to exit,
+    // verifies the archive again from a folder nobody else can write to, and
+    // only then replaces files. On error `PreparedUpdate` stays with the
+    // caller for a retry; on success the helper removes the staging folder.
+    rbu_win32::prepare_portable_swap(
+        &prepared.payload,
+        &prepared.digest,
         &prepared.target_dir,
         Some(&gui),
-        std::process::id(),
+        vec![prepared.temp_dir.clone()],
+        elevated,
     )
-    .map(drop)
-    .map_err(|error| format!("could not start the file update: {error}"))?;
-    staging_guard.keep();
-    Ok(())
+    .map_err(|error| format!("could not stage the file update: {error}"))?
+    .launch()
+    .map_err(|error| format!("could not start the file update: {error}"))
 }
 
 #[cfg(test)]
@@ -73,6 +67,7 @@ mod tests {
     use super::*;
     use rbu_core::update::{Arch, ReleaseAsset};
     use rbu_win32::UpdateLaunchError;
+    use std::path::PathBuf;
 
     #[test]
     fn a_cancelled_prompt_is_retryable_not_fatal() {
@@ -92,14 +87,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn failed_extract_cleans_only_the_staged_subdirectory() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let temp_dir = dir.path().join("prepared");
-        std::fs::create_dir_all(&temp_dir).expect("prepared dir");
-        let payload = temp_dir.join("rbu.zip");
-        std::fs::write(&payload, b"not a zip").expect("payload");
-        let prepared = PreparedUpdate {
+    fn prepared(scope: rbu_core::update::InstallScope) -> PreparedUpdate {
+        PreparedUpdate {
             plan: rbu_core::update::UpdatePlan {
                 version: "0.5.0".into(),
                 arch: Arch::X86_64,
@@ -113,18 +102,18 @@ mod tests {
                     browser_download_url: "https://example.invalid/SHA256SUMS.txt".into(),
                 },
             },
-            scope: rbu_core::update::InstallScope::PerUser,
-            target_dir: dir.path().join("target"),
-            temp_dir: temp_dir.clone(),
-            payload: payload.clone(),
-        };
-        let staged = prepared.staged_dir();
+            scope,
+            target_dir: PathBuf::from(r"C:\RBU"),
+            temp_dir: PathBuf::from(r"C:\Temp\rbu-update"),
+            payload: PathBuf::from(r"C:\Temp\rbu-update\rbu.zip"),
+            digest: "0".repeat(64),
+        }
+    }
 
-        let error = launch_portable(&prepared, false).expect_err("bad zip must fail");
-
-        assert!(error.contains("could not unpack"), "{error}");
-        assert!(!staged.exists(), "extract failure must clean staged");
-        assert!(temp_dir.exists(), "prepared temp_dir is retained for retry");
-        assert!(payload.exists(), "payload is retained for retry");
+    #[test]
+    fn an_all_users_copy_needs_elevation_before_anything_is_staged() {
+        let error = launch_portable(&prepared(rbu_core::update::InstallScope::Machine), false)
+            .expect_err("unelevated machine-scope update must stop here");
+        assert!(error.contains("Program Files"), "{error}");
     }
 }

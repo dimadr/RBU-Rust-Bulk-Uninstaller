@@ -426,6 +426,10 @@ mod tests {
             self.inner.is_reparse_point(path)
         }
 
+        fn canonicalize(&self, path: &Path) -> std::io::Result<std::path::PathBuf> {
+            self.inner.canonicalize(path)
+        }
+
         fn read_dir_meta(&self, path: &Path) -> std::io::Result<Vec<crate::ports::DirEntryMeta>> {
             if path == self.failing {
                 return Err(std::io::Error::new(

@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
 use rbu_core::ports::FileSystem;
-use rbu_core::util::format_bytes;
+use rbu_core::util::{fold_case, format_bytes};
 use rbu_core::{AppEntry, CertificateStatus, DiscoveryReport};
 
 use crate::cli::{ListArgs, SortField};
@@ -24,11 +24,7 @@ pub fn run(args: ListArgs, context: &Context) -> Result<ExitStatus, CommandError
         eprintln!("warning: {}: {}", failure.provider, failure.message);
     }
 
-    let query = args
-        .filter
-        .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let query = fold_case(args.filter.as_deref().unwrap_or_default());
     let fs = context.fs.as_ref();
     let mut apps: Vec<_> = report
         .apps
@@ -73,7 +69,9 @@ pub fn run(args: ListArgs, context: &Context) -> Result<ExitStatus, CommandError
     output::print_text(&text).map(|()| ExitStatus::Success)
 }
 
-/// Decide whether one discovered app survives the filters.
+/// Decide whether one discovered app survives the filters. `query` is the
+/// user's filter, already case-folded; names are folded the same way, so a
+//  match does not depend on the alphabet's capital forms.
 fn keep_app(app: &AppEntry, args: &ListArgs, fs: &dyn FileSystem, query: &str) -> bool {
     if !args.all && app.is_system_component {
         return false;
@@ -88,12 +86,12 @@ fn keep_app(app: &AppEntry, args: &ListArgs, fs: &dyn FileSystem, query: &str) -
         return false;
     }
     query.is_empty()
-        || app.id.to_ascii_lowercase().contains(query)
-        || app.display_name.to_ascii_lowercase().contains(query)
+        || fold_case(&app.id).contains(query)
+        || fold_case(&app.display_name).contains(query)
         || app
             .publisher
             .as_deref()
-            .is_some_and(|publisher| publisher.to_ascii_lowercase().contains(query))
+            .is_some_and(|publisher| fold_case(publisher).contains(query))
 }
 
 /// Order the filtered list. Entries missing the sort field always sort last,
@@ -148,6 +146,7 @@ mod tests {
     use super::{keep_app, option_order, sort_apps};
     use crate::cli::{ListArgs, SortField};
     use rbu_core::ports::FileSystem;
+    use rbu_core::util::fold_case;
     use rbu_core::util::format_bytes;
     use rbu_core::{
         AppEntry, AppSource, CertificateStatus, DirEntryInfo, RegistryHive, RegistryKey,
@@ -204,6 +203,14 @@ mod tests {
         fn file_size(&self, _path: &Path) -> Option<u64> {
             None
         }
+
+        fn is_reparse_point(&self, _path: &Path) -> bool {
+            false
+        }
+
+        fn canonicalize(&self, path: &Path) -> io::Result<std::path::PathBuf> {
+            Ok(path.to_path_buf())
+        }
     }
 
     fn registry_key() -> RegistryKey {
@@ -212,6 +219,29 @@ mod tests {
             RegistryView::Native64,
             r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Dead",
         )
+    }
+
+    #[test]
+    fn a_filter_matches_in_any_case_in_any_alphabet() {
+        let greek = app("sisyphos", "ΣΊΣΥΦΟΣ Editors");
+        let cyrillic = app("demo", "Пример приложения");
+        let turkish = app("diyar", "Diyarbakır SDK");
+        for (app, query) in [
+            (&greek, "σίσυφος"),
+            (&greek, "Σισυφος"),
+            (&cyrillic, "ПРИМЕР"),
+            (&cyrillic, "приложЕНИЯ"),
+            (&turkish, "DIYARBAKIR"),
+            (&turkish, "sdk"),
+        ] {
+            assert!(
+                keep_app(app, &args(), &MissingFileSystem, &fold_case(query)),
+                "{query:?} must find {}",
+                app.display_name
+            );
+        }
+        assert!(!keep_app(&cyrillic, &args(), &MissingFileSystem, "примера"));
+        assert!(!keep_app(&greek, &args(), &MissingFileSystem, "editors 2"));
     }
 
     #[test]

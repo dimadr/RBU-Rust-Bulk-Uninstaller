@@ -46,12 +46,9 @@ pub struct PreparedUpdate {
     pub temp_dir: PathBuf,
     /// Verified installer or portable archive.
     pub payload: PathBuf,
-}
-
-impl PreparedUpdate {
-    pub fn staged_dir(&self) -> PathBuf {
-        self.temp_dir.join("staged")
-    }
+    /// The SHA-256 the archive was verified against, for the swap helper to
+    /// verify it a second time from the folder it copies it to.
+    pub digest: String,
 }
 
 /// Download, checksum and stage the release asset for this copy.
@@ -95,7 +92,7 @@ pub fn prepare(
 
     // Any unverified byte is deleted, including the manifest being unusable:
     // returning the error drops `staging_guard`, which removes `temp_dir`.
-    verify_download(&plan, &payload, &file_name)?;
+    let digest = verify_download(&plan, &payload, &file_name)?;
     ensure_not_cancelled(cancel, &payload)?;
 
     staging_guard.keep();
@@ -105,6 +102,7 @@ pub fn prepare(
         target_dir: target.dir.clone(),
         temp_dir,
         payload,
+        digest,
     })
 }
 
@@ -131,11 +129,16 @@ fn asset_file_name(plan: &UpdatePlan) -> Result<String, PrepareError> {
     Ok(name.to_owned())
 }
 
-fn verify_download(plan: &UpdatePlan, payload: &Path, file_name: &str) -> Result<(), PrepareError> {
+fn verify_download(
+    plan: &UpdatePlan,
+    payload: &Path,
+    file_name: &str,
+) -> Result<String, PrepareError> {
     let expected = expected_digest_from(plan, file_name)?;
     let actual = sha256_file(payload)
         .map_err(|error| failed(format!("could not hash {}: {error}", payload.display())))?;
-    verify_hashed(payload, file_name, &expected, &actual)
+    verify_hashed(payload, file_name, &expected, &actual)?;
+    Ok(actual.to_ascii_lowercase())
 }
 
 fn expected_digest_from(plan: &UpdatePlan, file_name: &str) -> Result<String, PrepareError> {

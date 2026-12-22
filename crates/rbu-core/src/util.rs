@@ -538,6 +538,26 @@ pub fn cmp_ignore_case(left: &str, right: &str) -> std::cmp::Ordering {
     left.to_lowercase().cmp(&right.to_lowercase())
 }
 
+/// Unicode simple case folding for case-insensitive search.
+///
+/// Unlike `to_lowercase`, folding maps both sides of every case pair to one
+/// code point (`ΕΛΛΑΣ` and `ελλασ`, `ſ` and `s`, `ẞ` and `ß`), so a folded
+/// needle is found in a folded haystack however either was typed. The length
+/// never changes, which keeps substring matching exact. Multi-character full
+/// foldings such as `ß` → `ss` are deliberately not applied.
+pub fn fold_case(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            out.push(ch.to_ascii_lowercase());
+            continue;
+        }
+        let folded = crate::case_fold::fold_char(ch as u32);
+        out.push(char::from_u32(folded).unwrap_or(ch));
+    }
+    out
+}
+
 /// Format a byte count Explorer-style, base 1024, capped at GB.
 ///
 /// Labels stay `KB`/`MB`/`GB` (matching Windows Explorer and the historical
@@ -708,6 +728,57 @@ mod tests {
         assert_eq!(cmp_ignore_case("app", "AppB"), Ordering::Less);
         assert_eq!(cmp_ignore_case("Zebra", "apple"), Ordering::Greater);
         assert_eq!(cmp_ignore_case("Über", "über"), Ordering::Equal);
+    }
+
+    #[test]
+    fn fold_case_applies_unicode_simple_folding() {
+        // Every pair shares a case-folded form; `to_lowercase` fails each of
+        // them in one direction or another.
+        for (left, right) in [
+            ("ΟΔΟΣ", "οδος"),
+            ("ΟΔΟΣ", "οδοσ"),
+            ("ελλας", "ελλασ"),
+            ("ſ", "S"),
+            ("ẞ", "ß"),
+            ("µ", "Μ"),
+            ("ꮰ", "Ꮀ"),
+            ("K", "k"),
+            ("Ω", "Ω"),
+            ("Пример", "ПРИМЕР"),
+            ("Éditeur", "éditeur"),
+            ("Example", "eXaMpLe"),
+        ] {
+            assert_eq!(fold_case(left), fold_case(right), "{left} ~ {right}");
+        }
+    }
+
+    #[test]
+    fn fold_case_never_applies_full_or_locale_foldings() {
+        for (left, right) in [("ß", "ss"), ("İ", "i"), ("ı", "I"), ("ﬁ", "fi")] {
+            assert_ne!(fold_case(left), fold_case(right), "{left} !~ {right}");
+        }
+    }
+
+    #[test]
+    fn fold_case_is_idempotent_and_length_preserving() {
+        for text in [
+            "ΕΛΛΑΣ ελλασ ſ ẞ µ ꮰ Пример",
+            "",
+            "plain ASCII",
+            "😀 İstanbul",
+        ] {
+            let once = fold_case(text);
+            assert_eq!(fold_case(&once), once, "{text}");
+            assert_eq!(once.chars().count(), text.chars().count(), "{text}");
+        }
+    }
+
+    #[test]
+    fn every_folding_target_is_already_folded() {
+        for (from, to) in crate::case_fold::SIMPLE_FOLD {
+            assert_eq!(crate::case_fold::fold_char(to), to, "{from:#X} -> {to:#X}");
+            assert_ne!(from, to);
+        }
     }
 
     fn owner_index(apps: &[(&str, &str, &str)]) -> InstallOwnerIndex {

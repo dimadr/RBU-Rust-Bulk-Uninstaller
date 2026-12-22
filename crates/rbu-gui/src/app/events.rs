@@ -574,7 +574,7 @@ mod tests {
         let (event_tx, event_rx) = std::sync::mpsc::channel::<GuiEvent>();
         let (requests, _request_rx) = std::sync::mpsc::channel::<IconRequest>();
         let (_result_tx, results) = std::sync::mpsc::channel::<IconResult>();
-        let (_update_tx, update_rx) = std::sync::mpsc::channel::<UpdateInfo>();
+        let (_update_tx, update_rx) = std::sync::mpsc::channel::<crate::update::UpdateCheck>();
         let app = RbuApp {
             model: Default::default(),
             theme: ThemeSetting::System,
@@ -1364,6 +1364,7 @@ mod tests {
                     explicit: vec![0],
                     matched: Vec::new(),
                     missing: Vec::new(),
+                    ambiguous: Vec::new(),
                     selected: vec![0],
                 },
             )))))

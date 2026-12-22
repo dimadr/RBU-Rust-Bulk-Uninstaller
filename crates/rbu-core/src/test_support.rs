@@ -3,15 +3,19 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::ports::reg_type::{
+    REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_QWORD, REG_SZ,
+};
 use crate::ports::{
     DirEntryInfo, FileSystem, KnownFolder, KnownFolderError, KnownFolders, RegistryData,
-    RegistryError, RegistryKey, RegistryReader, RegistryValue, RegistryValueKind,
+    RegistryError, RegistryKey, RegistryRawValue, RegistryReader, RegistryValue, RegistryValueKind,
 };
 
 /// In-memory registry for deterministic provider tests.
 #[derive(Clone, Default)]
 pub struct MockRegistry {
     values: Arc<Mutex<HashMap<RegistryKey, Vec<RegistryValue>>>>,
+    raw: Arc<Mutex<HashMap<RegistryKey, Vec<RegistryRawValue>>>>,
     keys: Arc<Mutex<HashSet<RegistryKey>>>,
     failures: Arc<Mutex<HashMap<RegistryKey, RegistryError>>>,
 }
@@ -21,9 +25,20 @@ impl MockRegistry {
         Self::default()
     }
 
+    /// Key with a decoded view; its raw form is [`raw_from_values`] of it.
     pub fn with_key(self, key: RegistryKey, values: Vec<RegistryValue>) -> Self {
+        let raw = raw_from_values(&values);
+        self.raw.lock().unwrap().insert(key.clone(), raw);
         self.keys.lock().unwrap().insert(key.clone());
         self.values.lock().unwrap().insert(key, values);
+        self
+    }
+
+    /// Key whose stored bytes differ from what the decoded view suggests, the
+    /// way a real `REG_EXPAND_SZ` or an unknown type does.
+    pub fn with_raw_key(self, key: RegistryKey, values: Vec<RegistryRawValue>) -> Self {
+        self.keys.lock().unwrap().insert(key.clone());
+        self.raw.lock().unwrap().insert(key, values);
         self
     }
 
@@ -69,12 +84,64 @@ impl RegistryReader for MockRegistry {
             .unwrap_or_default())
     }
 
+    fn raw_values(&self, key: &RegistryKey) -> Result<Vec<RegistryRawValue>, RegistryError> {
+        if let Some(error) = self.failures.lock().unwrap().get(key) {
+            return Err(error.clone());
+        }
+        Ok(self
+            .raw
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .unwrap_or_default())
+    }
+
     fn key_exists(&self, key: &RegistryKey) -> Result<bool, RegistryError> {
         if let Some(error) = self.failures.lock().unwrap().get(key) {
             return Err(error.clone());
         }
         Ok(self.keys.lock().unwrap().contains(key))
     }
+}
+
+/// The stored form of decoded values, for test doubles that only know the
+/// decoded view. Never used outside tests: production reads the real bytes.
+pub fn raw_from_values(values: &[RegistryValue]) -> Vec<RegistryRawValue> {
+    values
+        .iter()
+        .map(|value| {
+            let (kind, bytes) = match &value.data {
+                RegistryData::String(text) => (
+                    match value.kind {
+                        RegistryValueKind::ExpandString => REG_EXPAND_SZ,
+                        _ => REG_SZ,
+                    },
+                    text.encode_utf16()
+                        .chain(Some(0))
+                        .flat_map(u16::to_le_bytes)
+                        .collect(),
+                ),
+                RegistryData::Dword(number) => (REG_DWORD, number.to_le_bytes().to_vec()),
+                RegistryData::Qword(number) => (REG_QWORD, number.to_le_bytes().to_vec()),
+                RegistryData::MultiString(parts) => (
+                    REG_MULTI_SZ,
+                    parts
+                        .iter()
+                        .flat_map(|part| part.encode_utf16().chain(Some(0)))
+                        .chain(Some(0))
+                        .flat_map(u16::to_le_bytes)
+                        .collect(),
+                ),
+                RegistryData::Binary(bytes) => (REG_BINARY, bytes.clone()),
+            };
+            RegistryRawValue {
+                name: value.name.clone(),
+                kind,
+                bytes,
+            }
+        })
+        .collect()
 }
 
 pub fn string_value(name: &str, value: &str) -> RegistryValue {
@@ -250,6 +317,10 @@ impl FileSystem for InMemoryFileSystem {
 
     fn is_reparse_point(&self, path: &Path) -> bool {
         self.reparse_points.lock().unwrap().contains(path)
+    }
+
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        Ok(path.to_path_buf())
     }
 }
 

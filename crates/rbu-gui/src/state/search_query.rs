@@ -138,11 +138,7 @@ impl PreparedSearchFields {
 }
 
 fn lowercase_text(text: &str) -> String {
-    if text.is_ascii() {
-        text.to_ascii_lowercase()
-    } else {
-        text.to_lowercase()
-    }
+    rbu_core::util::fold_case(text)
 }
 
 fn source_label_lower(source: AppSource) -> &'static str {
@@ -326,18 +322,18 @@ fn compile_contains(trimmed: &str, field: SearchField) -> Matcher {
         SearchField::Any => {
             let terms = trimmed
                 .split_whitespace()
-                .map(|term| term.to_lowercase())
+                .map(rbu_core::util::fold_case)
                 .collect();
             Matcher::ContainsAny { terms }
         }
         _ => Matcher::ContainsField {
-            needle: trimmed.to_lowercase(),
+            needle: rbu_core::util::fold_case(trimmed),
         },
     }
 }
 
 fn compile_exact(trimmed: &str, field: SearchField) -> Matcher {
-    let needle = trimmed.to_lowercase();
+    let needle = rbu_core::util::fold_case(trimmed);
     match field {
         SearchField::Any => Matcher::ExactAny { needle },
         _ => Matcher::ExactField { needle },
@@ -401,14 +397,14 @@ fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
             .windows(needle_lower.len())
             .any(|window| window.eq_ignore_ascii_case(needle_lower.as_bytes()));
     }
-    haystack.to_lowercase().contains(needle_lower)
+    rbu_core::util::fold_case(haystack).contains(needle_lower)
 }
 
 fn eq_ci(value: &str, needle_lower: &str) -> bool {
     if value.is_ascii() {
         return value.eq_ignore_ascii_case(needle_lower);
     }
-    value.to_lowercase() == needle_lower
+    rbu_core::util::fold_case(value) == needle_lower
 }
 
 fn contains_any(

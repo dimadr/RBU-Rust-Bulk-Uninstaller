@@ -104,6 +104,8 @@ pub struct SafetyEngine<'a> {
     shared: shared::RemainingIndex,
 }
 
+pub use paths::PathProtection;
+
 impl<'a> SafetyEngine<'a> {
     pub fn new(fs: &'a dyn FileSystem, paths: &'a SystemPaths, remaining: &'a [AppEntry]) -> Self {
         Self {

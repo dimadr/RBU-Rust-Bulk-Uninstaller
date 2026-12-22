@@ -63,8 +63,21 @@ pub struct PresetResolution {
     pub matched: Vec<usize>,
     /// Explicit references that no installed app matched.
     pub missing: Vec<String>,
+    /// Explicit references that match more than one installed app. They are
+    /// never selected: choosing one of several identically named installations
+    /// would depend on list order, so the preset has to name an explicit id.
+    pub ambiguous: Vec<PresetAmbiguity>,
     /// Final selection: explicit matches followed by filter matches, deduped.
     pub selected: Vec<usize>,
+}
+
+/// An explicit preset reference that fits more than one installed app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresetAmbiguity {
+    /// The reference as written in the preset: its name, or its id when nameless.
+    pub reference: String,
+    /// Indices into the supplied app list that all match the reference.
+    pub candidates: Vec<usize>,
 }
 
 fn compact(value: &str) -> String {
@@ -186,36 +199,49 @@ fn explicit_matches(reference: &PresetApp, app: &AppEntry) -> bool {
     true
 }
 
+/// Indices of every app `matches` accepts, or `None` when there is no match.
+fn matching(apps: &[AppEntry], matches: impl Fn(&AppEntry) -> bool) -> Option<Vec<usize>> {
+    let found: Vec<usize> = apps
+        .iter()
+        .enumerate()
+        .filter(|(_, app)| matches(app))
+        .map(|(index, _)| index)
+        .collect();
+    (!found.is_empty()).then_some(found)
+}
+
 /// Resolve explicit app references and filter rules against installed apps.
 ///
 /// Explicit refs match by stable id first, then by normalized name plus any
-/// supplied publisher/source. Filter-derived matches only contribute when there
-/// are no explicit apps. Missing refs are reported; nothing is deleted or run.
+/// supplied publisher/source. A reference that fits more than one installed app
+/// is reported as ambiguous and never selected: the choice would otherwise
+/// depend on list order. Filter-derived matches only contribute when there are
+/// no explicit apps. Missing refs are reported; nothing is deleted or run.
 pub fn resolve_preset(preset: &RbulPreset, apps: &[AppEntry]) -> PresetResolution {
     let mut resolution = PresetResolution::default();
     if !preset.apps.is_empty() {
         for reference in &preset.apps {
-            let found = apps
-                .iter()
-                .position(|app| app.id == reference.id)
-                .or_else(|| {
-                    apps.iter()
-                        .position(|app| app.id.eq_ignore_ascii_case(&reference.id))
-                })
-                .or_else(|| apps.iter().position(|app| explicit_matches(reference, app)));
+            let found = matching(apps, |app| app.id == reference.id)
+                .or_else(|| matching(apps, |app| app.id.eq_ignore_ascii_case(&reference.id)))
+                .or_else(|| matching(apps, |app| explicit_matches(reference, app)));
+            let label = || {
+                if reference.name.trim().is_empty() {
+                    reference.id.clone()
+                } else {
+                    reference.name.clone()
+                }
+            };
             match found {
-                Some(index) => {
-                    if !resolution.explicit.contains(&index) {
-                        resolution.explicit.push(index);
+                Some(found) if found.len() == 1 => {
+                    if !resolution.explicit.contains(&found[0]) {
+                        resolution.explicit.push(found[0]);
                     }
                 }
-                None => resolution
-                    .missing
-                    .push(if reference.name.trim().is_empty() {
-                        reference.id.clone()
-                    } else {
-                        reference.name.clone()
-                    }),
+                Some(candidates) => resolution.ambiguous.push(PresetAmbiguity {
+                    reference: label(),
+                    candidates,
+                }),
+                None => resolution.missing.push(label()),
             }
         }
         resolution.selected = resolution.explicit.clone();
@@ -375,5 +401,106 @@ mod tests {
             Vec::<usize>::new()
         );
         assert_eq!(resolve_preset(&preset, &apps()).missing.len(), 1);
+    }
+
+    fn demo(id: &str, publisher: &str) -> AppEntry {
+        app(id, "Demo", publisher, AppSource::Registry)
+    }
+
+    #[test]
+    fn an_ambiguous_name_fallback_is_reported_and_never_selected_in_either_order() {
+        let preset = RbulPreset {
+            version: 1,
+            name: None,
+            filters: PresetFilters::default(),
+            apps: vec![PresetApp {
+                id: "old".into(),
+                name: "Demo".into(),
+                publisher: None,
+                source: None,
+            }],
+        };
+        // Reversing the list must not change the outcome: neither app is chosen.
+        for list in [
+            vec![demo("one", "Vendor"), demo("two", "Vendor")],
+            vec![demo("two", "Vendor"), demo("one", "Vendor")],
+        ] {
+            let resolution = resolve_preset(&preset, &list);
+            assert!(resolution.selected.is_empty(), "{:?}", resolution.selected);
+            assert!(resolution.explicit.is_empty());
+            assert!(resolution.missing.is_empty());
+            assert_eq!(resolution.ambiguous.len(), 1);
+            assert_eq!(resolution.ambiguous[0].reference, "Demo");
+            let mut ids: Vec<&str> = resolution.ambiguous[0]
+                .candidates
+                .iter()
+                .map(|&index| list[index].id.as_str())
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(ids, ["one", "two"]);
+        }
+    }
+
+    #[test]
+    fn an_exact_id_wins_over_same_named_apps_and_a_unique_fallback_still_selects() {
+        let list = [demo("one", "Vendor"), demo("two", "Other")];
+        let reference = |id: &str, publisher: Option<&str>| RbulPreset {
+            version: 1,
+            name: None,
+            filters: PresetFilters::default(),
+            apps: vec![PresetApp {
+                id: id.into(),
+                name: "Demo".into(),
+                publisher: publisher.map(str::to_owned),
+                source: None,
+            }],
+        };
+
+        let by_id = resolve_preset(&reference("two", None), &list);
+        assert_eq!(by_id.selected, [1]);
+        assert!(by_id.ambiguous.is_empty());
+
+        // Publisher narrows the fallback to one installation.
+        let unique = resolve_preset(&reference("old", Some("Other")), &list);
+        assert_eq!(unique.selected, [1]);
+        assert!(unique.ambiguous.is_empty());
+    }
+
+    #[test]
+    fn an_ambiguous_reference_is_not_missing_and_does_not_hide_other_references() {
+        let list = [
+            demo("one", "Vendor"),
+            demo("two", "Vendor"),
+            app("three", "Other", "X", AppSource::Registry),
+        ];
+        let preset = RbulPreset {
+            version: 1,
+            name: None,
+            filters: PresetFilters::default(),
+            apps: vec![
+                PresetApp {
+                    id: "old".into(),
+                    name: "Demo".into(),
+                    publisher: None,
+                    source: None,
+                },
+                PresetApp {
+                    id: "three".into(),
+                    name: "Other".into(),
+                    publisher: None,
+                    source: None,
+                },
+                PresetApp {
+                    id: "gone".into(),
+                    name: "Gone".into(),
+                    publisher: None,
+                    source: None,
+                },
+            ],
+        };
+        let resolution = resolve_preset(&preset, &list);
+        assert_eq!(resolution.selected, [2]);
+        assert_eq!(resolution.missing, ["Gone"]);
+        assert_eq!(resolution.ambiguous.len(), 1);
     }
 }

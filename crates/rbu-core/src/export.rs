@@ -89,13 +89,19 @@ pub fn csv_bytes(apps: &[AppEntry]) -> Vec<u8> {
 
 /// JSON export in the documented [`DiscoveryReport`] shape.
 ///
-/// `failures` is empty: a selection export has no scan to report.
-pub fn json_bytes(apps: &[AppEntry]) -> Result<Vec<u8>, serde_json::Error> {
-    let report = DiscoveryReport {
+/// `failures` carries the providers that failed during discovery, so a reader
+/// can tell an incomplete inventory from a complete one. A selection export has
+/// no scan to report; build it with [`selection_report`].
+pub fn json_bytes(report: &DiscoveryReport) -> Result<Vec<u8>, serde_json::Error> {
+    serde_json::to_vec_pretty(report)
+}
+
+/// The report shape for an app selection: the apps and no provider failures.
+pub fn selection_report(apps: &[AppEntry]) -> DiscoveryReport {
+    DiscoveryReport {
         apps: apps.to_vec(),
         failures: Vec::new(),
-    };
-    serde_json::to_vec_pretty(&report)
+    }
 }
 
 fn csv_row(app: &AppEntry) -> Vec<String> {
@@ -128,6 +134,7 @@ pub fn path_text(path: Option<&Path>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::ProviderFailure;
     use std::path::PathBuf;
 
     /// Count RFC 4180 fields, respecting quoted commas and doubled quotes.
@@ -181,13 +188,34 @@ mod tests {
 
     #[test]
     fn json_export_keeps_the_discovery_report_shape() {
-        let bytes = json_bytes(&[hostile_app()]).unwrap();
+        let bytes = json_bytes(&selection_report(&[hostile_app()])).unwrap();
         let decoded: DiscoveryReport = serde_json::from_slice(&bytes).expect("report shape");
         assert_eq!(decoded.apps.len(), 1);
         assert_eq!(decoded.apps[0].display_name, "=cmd|' /C calc'!A0");
         assert!(decoded.failures.is_empty());
         // Pretty-printed like the CLI, not a single line.
         assert!(bytes.windows(2).any(|pair| pair == b"\n "));
+    }
+
+    #[test]
+    fn json_export_keeps_every_provider_failure_of_the_report() {
+        // One healthy provider and one that failed: the file must say so
+        // instead of presenting the inventory as complete.
+        let report = DiscoveryReport {
+            apps: vec![hostile_app()],
+            failures: vec![ProviderFailure {
+                provider: "registry".into(),
+                message: "access denied".into(),
+            }],
+        };
+        let decoded: DiscoveryReport =
+            serde_json::from_slice(&json_bytes(&report).unwrap()).expect("report shape");
+        assert_eq!(decoded.apps.len(), 1);
+        assert_eq!(decoded.failures, report.failures);
+
+        let text = String::from_utf8(json_bytes(&report).unwrap()).unwrap();
+        assert!(text.contains("\"provider\": \"registry\""), "{text}");
+        assert!(text.contains("\"message\": \"access denied\""), "{text}");
     }
 
     #[test]

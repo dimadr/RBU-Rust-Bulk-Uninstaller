@@ -703,6 +703,12 @@ mod tests {
         fn file_size(&self, path: &Path) -> Option<u64> {
             self.inner.file_size(path)
         }
+        fn is_reparse_point(&self, path: &Path) -> bool {
+            self.inner.is_reparse_point(path)
+        }
+        fn canonicalize(&self, path: &Path) -> std::io::Result<std::path::PathBuf> {
+            self.inner.canonicalize(path)
+        }
     }
 
     #[test]

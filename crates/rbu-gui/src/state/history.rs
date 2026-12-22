@@ -84,7 +84,7 @@ pub struct UninstallHistoryEntry {
 impl UninstallHistoryEntry {
     /// Case-insensitive match over the fields the history table shows.
     pub fn matches(&self, query: &str) -> bool {
-        self.matches_lower(&query.trim().to_lowercase())
+        self.matches_lower(&rbu_core::util::fold_case(query.trim()))
     }
 
     /// Same as [`Self::matches`] for a query the caller already lowered.
@@ -115,7 +115,7 @@ impl UninstallHistoryEntry {
         ];
         haystacks
             .iter()
-            .any(|value| value.to_lowercase().contains(query_lower))
+            .any(|value| rbu_core::util::fold_case(value).contains(query_lower))
     }
 }
 
@@ -416,7 +416,7 @@ impl HistoryView {
             return false;
         }
 
-        let query_lower = query.trim().to_lowercase();
+        let query_lower = rbu_core::util::fold_case(query.trim());
         self.indices.clear();
         self.indices.extend(
             history

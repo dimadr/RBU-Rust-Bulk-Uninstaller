@@ -6,11 +6,14 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rbu_core::command::CommandSpec;
+use rbu_core::command::{
+    program_search_directories, resolve_bare_program, BareProgram, CommandSpec,
+};
 use rbu_core::runner::{ProcessLauncher, ProcessOutcome, RunnerError, RunningProcess};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, POINT};
 use windows::Win32::System::Environment::{FreeEnvironmentStringsW, GetEnvironmentStringsW};
+use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows::Win32::System::Threading::{
     CreateProcessW, GetCurrentProcessId, GetExitCodeProcess, OpenProcess,
     QueryFullProcessImageNameW, ResumeThread, TerminateProcess, CREATE_SUSPENDED,
@@ -35,7 +38,7 @@ impl ProcessLauncher for Win32ProcessLauncher {
 }
 
 fn launch(command: &CommandSpec) -> Result<Box<dyn RunningProcess>, Win32Error> {
-    let program = resolve_program(&command.program)?;
+    let program = resolve_program(&command.program, command.owner_roots.as_deref())?;
     let program_wide = wide(&program.to_string_lossy());
     let mut command_line = wide(&command.command_line());
     let current_directory = command
@@ -206,50 +209,53 @@ impl Drop for OwnedHandle {
 
 const DEFAULT_PATHEXT: &str = ".EXE;.CMD;.BAT;.COM";
 
-fn resolve_program(program: &Path) -> Result<PathBuf, Win32Error> {
+/// Locate the program a command starts.
+///
+/// A path with a directory is taken as written. A bare name goes through
+/// [`resolve_bare_program`]: `%SystemRoot%\System32`, then `PATH`, and with
+/// `owner_roots` the first match must also sit in the Windows directory or in
+/// one of those folders. The Windows directory comes from the system, not
+/// from `SystemRoot`, so a rewritten variable cannot make a folder trusted.
+fn resolve_program(program: &Path, owner_roots: Option<&[PathBuf]>) -> Result<PathBuf, Win32Error> {
     if program.components().count() > 1 {
         return Ok(program.to_path_buf());
     }
-
-    let names = candidate_names(program);
-    let mut directories: Vec<PathBuf> = Vec::new();
-    if let Ok(root) = std::env::var("SystemRoot") {
-        directories.push(Path::new(&root).join("System32"));
+    let windows_dir = windows_directory();
+    let directories =
+        program_search_directories(windows_dir.as_deref(), std::env::var_os("PATH").as_deref());
+    match resolve_bare_program(
+        program,
+        &directories,
+        &pathext_extensions(),
+        owner_roots,
+        windows_dir.as_deref(),
+        |candidate| candidate.is_file(),
+    ) {
+        BareProgram::Trusted(candidate) => Ok(candidate),
+        BareProgram::Untrusted(candidate) => Err(Win32Error::Message(format!(
+            "refusing to start '{}': it is outside the Windows directory and every folder that owns this command",
+            candidate.display()
+        ))),
+        BareProgram::NotFound => Err(Win32Error::Message(format!(
+            "cannot resolve executable '{}'",
+            program.display()
+        ))),
     }
-    if let Some(path) = std::env::var_os("PATH") {
-        directories.extend(std::env::split_paths(&path));
-    }
-
-    for name in &names {
-        for directory in &directories {
-            let candidate = directory.join(name);
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-
-    Err(Win32Error::Message(format!(
-        "cannot resolve executable '{}'",
-        program.display()
-    )))
 }
 
-/// Names to probe for a bare program: the exact name, then PATHEXT expansions.
-///
-/// Synthesized WinGet/Scoop/Chocolatey commands (`winget uninstall ...`) carry
-/// no extension, so probing the bare name alone never finds `winget.exe` or
-/// `scoop.cmd`.
-fn candidate_names(program: &Path) -> Vec<PathBuf> {
-    let mut names = vec![program.to_path_buf()];
-    if program.extension().is_none() {
-        for extension in pathext_extensions() {
-            let mut name = program.as_os_str().to_owned();
-            name.push(extension);
-            names.push(PathBuf::from(name));
-        }
+/// The Windows directory as the system reports it, without its terminator.
+fn windows_directory() -> Option<PathBuf> {
+    const MAX_PATH: usize = 260;
+    let mut buffer = vec![0u16; MAX_PATH + 1];
+    // SAFETY: the buffer is live and `MAX_PATH + 1` units long for the call.
+    // The return value is the number of units written, without the terminator;
+    // a longer value (or 0) means the directory did not fit or was not read.
+    let len = unsafe { GetWindowsDirectoryW(Some(&mut buffer)) } as usize;
+    if len == 0 || len > MAX_PATH {
+        return None;
     }
-    names
+    buffer.truncate(len);
+    Some(PathBuf::from(OsString::from_wide(&buffer)))
 }
 
 fn pathext_extensions() -> Vec<String> {
@@ -460,12 +466,24 @@ pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// The updater replaces the running binaries, so it must survive RBU exiting and
 /// must never inherit RBU's console.
 pub fn spawn_detached(program: &Path, arguments: &[&std::ffi::OsStr]) -> Result<u32, Win32Error> {
+    spawn_detached_in(program, arguments, None)
+}
+
+/// [`spawn_detached`] with a working directory of the caller's choosing.
+pub(crate) fn spawn_detached_in(
+    program: &Path,
+    arguments: &[&std::ffi::OsStr],
+    directory: Option<&Path>,
+) -> Result<u32, Win32Error> {
     use std::os::windows::process::CommandExt;
 
     let mut command = std::process::Command::new(program);
     command
         .args(arguments)
         .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    if let Some(directory) = directory {
+        command.current_dir(directory);
+    }
     Ok(command.spawn()?.id())
 }
 
@@ -473,6 +491,7 @@ pub fn spawn_detached(program: &Path, arguments: &[&std::ffi::OsStr]) -> Result<
 mod tests {
     use super::*;
     use rbu_core::command::CommandArgument;
+    use rbu_core::util::{normalize_path_key, path_is_within};
 
     #[test]
     fn maps_access_denied_to_access_denied_error() {
@@ -531,14 +550,14 @@ mod tests {
 
     #[test]
     fn resolves_bare_executable_from_system32() {
-        let resolved = resolve_program(Path::new("cmd.exe")).expect("cmd.exe should resolve");
+        let resolved = resolve_program(Path::new("cmd.exe"), None).expect("cmd.exe should resolve");
         assert!(resolved.is_file());
     }
 
     #[test]
     fn resolves_bare_name_through_pathext() {
         // Synthesized WinGet/Scoop/Chocolatey commands carry no extension.
-        let resolved = resolve_program(Path::new("cmd")).expect("PATHEXT should resolve cmd");
+        let resolved = resolve_program(Path::new("cmd"), None).expect("PATHEXT should resolve cmd");
         assert!(resolved.is_file());
         assert!(
             resolved
@@ -552,8 +571,32 @@ mod tests {
     }
 
     #[test]
+    fn system32_is_trusted_under_any_ownership_policy() {
+        let elsewhere = tempfile::tempdir().unwrap();
+        let roots = [elsewhere.path().to_path_buf()];
+        let resolved = resolve_program(Path::new("cmd.exe"), Some(&roots))
+            .expect("the Windows directory is always trusted");
+        assert!(resolved.is_file());
+        assert!(
+            path_is_within(
+                &normalize_path_key(&resolved),
+                &normalize_path_key(&windows_directory().expect("Windows directory is known"))
+            ),
+            "resolved {}",
+            resolved.display()
+        );
+    }
+
+    #[test]
+    fn the_windows_directory_comes_from_the_system_not_the_environment() {
+        let directory = windows_directory().expect("GetWindowsDirectoryW works in a session");
+        assert!(directory.is_dir(), "{}", directory.display());
+        assert!(directory.join("System32").is_dir());
+    }
+
+    #[test]
     fn candidate_names_only_expand_extensionless_programs() {
-        let bare = candidate_names(Path::new("winget"));
+        let bare = rbu_core::command::candidate_names(Path::new("winget"), &pathext_extensions());
         assert!(bare
             .iter()
             .any(|name| name.to_string_lossy().eq_ignore_ascii_case("winget.exe")));
@@ -561,7 +604,7 @@ mod tests {
             .iter()
             .any(|name| name.to_string_lossy().eq_ignore_ascii_case("winget.cmd")));
         assert_eq!(
-            candidate_names(Path::new("winget.exe")),
+            rbu_core::command::candidate_names(Path::new("winget.exe"), &pathext_extensions()),
             vec![PathBuf::from("winget.exe")]
         );
     }
@@ -650,6 +693,7 @@ mod tests {
             ],
             working_directory: None,
             env: Default::default(),
+            owner_roots: None,
         };
 
         let mut process = launcher.launch(&command).expect("process should launch");
@@ -747,6 +791,7 @@ mod tests {
             ],
             working_directory: None,
             env: BTreeMap::from([("RBU_ENV_TEST".to_string(), "7".to_string())]),
+            owner_roots: None,
         };
 
         let mut process = launcher.launch(&command).expect("process should launch");

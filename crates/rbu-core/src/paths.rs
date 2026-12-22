@@ -24,6 +24,13 @@ pub struct SystemPaths {
     pub desktop_user: Option<PathBuf>,
     pub desktop_public: Option<PathBuf>,
     pub documents: Option<PathBuf>,
+    /// User data folders. Detected under the profile, then overlaid with the
+    /// shell's known-folder location, so a redirected folder — on another
+    /// drive, or under OneDrive — is protected where it actually lives.
+    pub downloads: Option<PathBuf>,
+    pub pictures: Option<PathBuf>,
+    pub videos: Option<PathBuf>,
+    pub music: Option<PathBuf>,
     pub windows_dir: Option<PathBuf>,
     pub scoop_root: Option<PathBuf>,
     pub steam_root: Option<PathBuf>,
@@ -82,6 +89,11 @@ impl SystemPaths {
         let documents = user_profile
             .as_ref()
             .map(|profile| profile.join("Documents"));
+        let user_folder = |name: &str| user_profile.as_ref().map(|profile| profile.join(name));
+        let downloads = user_folder("Downloads");
+        let pictures = user_folder("Pictures");
+        let videos = user_folder("Videos");
+        let music = user_folder("Music");
         let epic_manifests = program_data
             .as_ref()
             .map(|root| root.join(r"Epic\EpicGamesLauncher\Data\Manifests"));
@@ -112,6 +124,10 @@ impl SystemPaths {
             desktop_user,
             desktop_public,
             documents,
+            downloads,
+            pictures,
+            videos,
+            music,
             windows_dir: env("SystemRoot").or_else(|| Some(system_drive.join("Windows"))),
             scoop_root,
             steam_root: None,
@@ -126,7 +142,7 @@ impl SystemPaths {
         paths
     }
 
-    /// Overlay shell-known folders so OneDrive redirections are protected.
+    /// Overlay shell-known folders so OneDrive and custom redirections are protected.
     pub fn apply_known_folders(
         &mut self,
         known: &dyn KnownFolders,
@@ -135,6 +151,10 @@ impl SystemPaths {
         for folder in [
             KnownFolder::Desktop,
             KnownFolder::Documents,
+            KnownFolder::Downloads,
+            KnownFolder::Pictures,
+            KnownFolder::Videos,
+            KnownFolder::Music,
             KnownFolder::StartupUser,
             KnownFolder::StartupCommon,
         ] {
@@ -142,6 +162,10 @@ impl SystemPaths {
                 Ok(path) => match folder {
                     KnownFolder::Desktop => self.desktop_user = Some(path),
                     KnownFolder::Documents => self.documents = Some(path),
+                    KnownFolder::Downloads => self.downloads = Some(path),
+                    KnownFolder::Pictures => self.pictures = Some(path),
+                    KnownFolder::Videos => self.videos = Some(path),
+                    KnownFolder::Music => self.music = Some(path),
                     KnownFolder::StartupUser => self.startup_user = Some(path),
                     KnownFolder::StartupCommon => self.startup_common = Some(path),
                 },
@@ -174,6 +198,10 @@ impl SystemPaths {
             desktop_user: Some(root.join(r"User\Desktop")),
             desktop_public: Some(root.join(r"Users\Public\Desktop")),
             documents: Some(root.join(r"User\Documents")),
+            downloads: Some(root.join(r"User\Downloads")),
+            pictures: Some(root.join(r"User\Pictures")),
+            videos: Some(root.join(r"User\Videos")),
+            music: Some(root.join(r"User\Music")),
             windows_dir: Some(root.join("Windows")),
             scoop_root: Some(root.join("scoop")),
             steam_root: Some(root.join("Steam")),
@@ -245,8 +273,32 @@ mod tests {
 
         let failures = paths.apply_known_folders(&known);
 
-        assert_eq!(failures.len(), 4);
+        assert_eq!(failures.len(), 8);
         assert_eq!(paths.documents, fallback);
+    }
+
+    #[test]
+    fn redirected_user_data_folders_override_the_profile_defaults() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut paths = SystemPaths::for_test(temp.path());
+        let known = MockKnownFolders::new()
+            .with_path(KnownFolder::Downloads, r"D:\Media\Downloads")
+            .with_path(KnownFolder::Pictures, r"D:\Media\Pictures")
+            .with_path(KnownFolder::Videos, r"D:\Media\Videos")
+            .with_path(KnownFolder::Music, r"D:\Media\Music");
+
+        let _ = paths.apply_known_folders(&known);
+
+        assert_eq!(
+            paths.downloads.as_deref(),
+            Some(Path::new(r"D:\Media\Downloads"))
+        );
+        assert_eq!(
+            paths.pictures.as_deref(),
+            Some(Path::new(r"D:\Media\Pictures"))
+        );
+        assert_eq!(paths.videos.as_deref(), Some(Path::new(r"D:\Media\Videos")));
+        assert_eq!(paths.music.as_deref(), Some(Path::new(r"D:\Media\Music")));
     }
 }
 

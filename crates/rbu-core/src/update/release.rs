@@ -96,20 +96,49 @@ pub fn valid_release_url(url: &str) -> bool {
             .any(|character| character.is_whitespace() || character.is_control())
 }
 
-/// Parse a GitHub "latest release" payload, keeping it only when it is a
-/// stable release newer than `current`.
-pub fn parse_latest_release(json: &str, current: Version) -> Option<UpdateInfo> {
-    let release: Release = serde_json::from_str(json).ok()?;
-    if release.draft || release.prerelease || !valid_release_url(&release.html_url) {
-        return None;
+/// Why the release feed could not be read as a release at all.
+///
+/// These are failures, distinct from a feed that was read and holds no newer
+/// version: a parse failure must never be reported as "up to date".
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ReleaseFeedError {
+    #[error("the release feed was not a valid release object: {0}")]
+    Malformed(String),
+    #[error("the latest release is a draft or a pre-release, not a stable release")]
+    NotStable,
+    #[error("the latest release is not published on RBU's own release page")]
+    UntrustedSource,
+    #[error("the latest release tag {0:?} is not a version this build understands")]
+    BadTag(String),
+}
+
+/// Parse a GitHub "latest release" payload.
+///
+/// `Ok(None)` means the feed was read and the latest stable release is not
+/// newer than `current`. Anything that prevents reading the feed — malformed
+/// JSON, a missing or non-numeric tag, a foreign release page, a draft or
+/// pre-release — is an error, so a broken feed is never mistaken for an
+/// up-to-date installation.
+pub fn parse_latest_release(
+    json: &str,
+    current: Version,
+) -> Result<Option<UpdateInfo>, ReleaseFeedError> {
+    let release: Release = serde_json::from_str(json)
+        .map_err(|error| ReleaseFeedError::Malformed(error.to_string()))?;
+    if release.draft || release.prerelease {
+        return Err(ReleaseFeedError::NotStable);
     }
-    let latest = Version::parse(&release.tag_name)?;
-    (latest > current).then_some(UpdateInfo {
+    if !valid_release_url(&release.html_url) {
+        return Err(ReleaseFeedError::UntrustedSource);
+    }
+    let latest = Version::parse(&release.tag_name)
+        .ok_or_else(|| ReleaseFeedError::BadTag(release.tag_name.clone()))?;
+    Ok((latest > current).then_some(UpdateInfo {
         latest,
         html_url: release.html_url,
         notes: release.body,
         assets: release.assets,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -180,7 +209,9 @@ mod tests {
     #[test]
     fn accepts_newer_release() {
         let json = release_json("v0.3.0", RELEASE_URL, false, false);
-        let info = parse_latest_release(&json, version("0.2.1")).expect("newer release");
+        let info = parse_latest_release(&json, version("0.2.1"))
+            .expect("release feed is valid")
+            .expect("newer release");
         assert_eq!(info.latest, version("0.3.0"));
         assert_eq!(info.html_url, RELEASE_URL);
         assert_eq!(info.assets.len(), 1);
@@ -200,30 +231,35 @@ mod tests {
     }
 
     #[test]
-    fn ignores_draft_and_prerelease() {
+    fn a_draft_or_prerelease_is_an_error_not_up_to_date() {
         let current = version("0.2.1");
         for json in [
             release_json("v0.3.0", RELEASE_URL, true, false),
             release_json("v0.3.0", RELEASE_URL, false, true),
         ] {
-            assert!(parse_latest_release(&json, current).is_none());
+            assert_eq!(
+                parse_latest_release(&json, current),
+                Err(ReleaseFeedError::NotStable),
+                "{json}"
+            );
         }
     }
 
     #[test]
-    fn ignores_equal_or_older_release() {
+    fn an_equal_or_older_release_is_a_successful_no_update() {
         let current = version("0.2.1");
         for tag in ["v0.2.1", "v0.2.0", "v0.1.9"] {
             let json = release_json(tag, RELEASE_URL, false, false);
-            assert!(
-                parse_latest_release(&json, current).is_none(),
+            assert_eq!(
+                parse_latest_release(&json, current),
+                Ok(None),
                 "accepted {tag}"
             );
         }
     }
 
     #[test]
-    fn rejects_foreign_or_unsafe_urls() {
+    fn a_foreign_or_unsafe_release_url_is_an_error() {
         let current = version("0.2.1");
         for url in [
             "https://example.com/releases/tag/v0.3.0",
@@ -232,20 +268,38 @@ mod tests {
             "https://github.com/5wi5wi/RBU-Rust-Bulk-Uninstaller/releases/tag/v0.3.0 extra",
         ] {
             let json = release_json("v0.3.0", url, false, false);
-            assert!(
-                parse_latest_release(&json, current).is_none(),
+            assert_eq!(
+                parse_latest_release(&json, current),
+                Err(ReleaseFeedError::UntrustedSource),
                 "accepted {url:?}"
             );
         }
     }
 
     #[test]
-    fn rejects_malformed_payload_or_tag() {
+    fn a_malformed_payload_or_tag_is_a_diagnostic_error() {
         let current = version("0.2.1");
-        assert!(parse_latest_release("not json", current).is_none());
-        assert!(parse_latest_release("{}", current).is_none());
+        assert!(matches!(
+            parse_latest_release("not json", current),
+            Err(ReleaseFeedError::Malformed(_))
+        ));
+        // An empty object parses as JSON but is not a release: never "up to date".
+        assert!(matches!(
+            parse_latest_release("{}", current),
+            Err(ReleaseFeedError::Malformed(_))
+        ));
         let json = release_json("0.3", RELEASE_URL, false, false);
-        assert!(parse_latest_release(&json, current).is_none());
+        assert_eq!(
+            parse_latest_release(&json, current),
+            Err(ReleaseFeedError::BadTag("0.3".into()))
+        );
+        for tag in ["v0.3.0-beta", "release-0.3.0"] {
+            let json = release_json(tag, RELEASE_URL, false, false);
+            assert_eq!(
+                parse_latest_release(&json, current),
+                Err(ReleaseFeedError::BadTag(tag.into()))
+            );
+        }
     }
 
     #[test]

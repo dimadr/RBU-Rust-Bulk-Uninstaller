@@ -2730,10 +2730,13 @@ version = "0.6.2"
 dependencies = [
  "rayon",
  "rbu-core",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
  "windows",
+ "zip",
 ]
 
 [[package]]

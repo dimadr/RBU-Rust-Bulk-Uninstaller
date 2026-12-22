@@ -64,6 +64,10 @@ pub fn show(ctx: &Context, state: &mut PresetModalState, apps: &[AppEntry]) -> P
             .collect()
     };
     let has_matches = !resolution.selected.is_empty();
+    // An entry that fits several installed apps selects none of them. Picking
+    // one for the user would be a guess about what to uninstall, so the
+    // preset has to be made explicit first.
+    let ambiguous = !resolution.ambiguous.is_empty();
 
     let keys = modal::show_with_keys(
         ctx,
@@ -123,6 +127,28 @@ pub fn show(ctx: &Context, state: &mut PresetModalState, apps: &[AppEntry]) -> P
                         }
                     });
             }
+            if ambiguous {
+                ui.add_space(8.0);
+                section_title(ui, "Ambiguous \u{2014} name the app exactly");
+                ui.add_space(4.0);
+                for entry in &resolution.ambiguous {
+                    let candidates: Vec<String> = entry
+                        .candidates
+                        .iter()
+                        .filter_map(|index| apps.get(*index))
+                        .map(|app| format!("{} [{}]", app.display_name, app.id))
+                        .collect();
+                    ui.label(
+                        RichText::new(format!(
+                            "{} matches several installed apps: {}",
+                            entry.reference,
+                            candidates.join(", ")
+                        ))
+                        .size(11.5)
+                        .color(tokens.warning),
+                    );
+                }
+            }
             ui.add_space(10.0);
             ui.label(
                 RichText::new(
@@ -133,13 +159,19 @@ pub fn show(ctx: &Context, state: &mut PresetModalState, apps: &[AppEntry]) -> P
             );
             modal::footer(ui, |ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let can_apply = has_matches && !ambiguous;
                     let apply_button = ui
-                        .add_enabled_ui(has_matches, |ui| primary_button(ui, "Apply preset"))
+                        .add_enabled_ui(can_apply, |ui| primary_button(ui, "Apply preset"))
                         .inner;
-                    let apply_button = if has_matches {
+                    let apply_button = if ambiguous {
+                        apply_button.on_disabled_hover_text(
+                            "Some preset entries match more than one installed app. Use their exact application ids.",
+                        )
+                    } else if !has_matches {
                         apply_button
+                            .on_disabled_hover_text("No installed apps match this preset")
                     } else {
-                        apply_button.on_disabled_hover_text("No installed apps match this preset")
+                        apply_button
                     };
                     if apply_button.clicked() {
                         apply = true;
@@ -202,8 +234,58 @@ mod tests {
                 explicit: vec![0],
                 matched: Vec::new(),
                 missing: vec!["Missing App".into()],
+                ambiguous: Vec::new(),
                 selected: vec![0],
             },
+        }
+    }
+
+    #[test]
+    fn an_ambiguous_preset_is_shown_and_cannot_be_applied() {
+        for theme in THEMES {
+            let apps = vec![app("Alpha"), app("Beta")];
+            let mut loaded = loaded();
+            loaded.resolution = PresetResolution {
+                explicit: Vec::new(),
+                matched: Vec::new(),
+                missing: Vec::new(),
+                ambiguous: vec![rbu_core::PresetAmbiguity {
+                    reference: "Shared".into(),
+                    candidates: vec![0, 1],
+                }],
+                selected: vec![0],
+            };
+            let mut state = PresetModalState {
+                open: true,
+                loaded: Some(loaded),
+            };
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = PresetModalOutput::default();
+            let _ = Context::default().run_ui(input, |ui| {
+                out = show(ui.ctx(), &mut state, &apps);
+            });
+            assert!(out.apply.is_none(), "an ambiguous preset cannot be applied");
+            assert!(state.open);
+            let shapes = paint(960.0, 720.0, theme, |ui| {
+                let _ = show(ui.ctx(), &mut state, &apps);
+            });
+            let labels: Vec<String> = texts(&shapes).into_iter().map(|(text, _)| text).collect();
+            let shown = labels.join(" ");
+            assert!(shown.contains("Ambiguous"), "{theme:?}: {shown}");
+            assert!(
+                shown.contains("Shared matches several installed apps"),
+                "{shown}"
+            );
+            assert!(
+                shown.contains("Alpha [Alpha]") && shown.contains("Beta [Beta]"),
+                "{shown}"
+            );
         }
     }
 

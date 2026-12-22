@@ -1,11 +1,10 @@
 fn main() {
     println!("cargo:rerun-if-changed=../../assets/rbu.ico");
     println!("cargo:rerun-if-changed=../../assets/rbu.exe.manifest");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        return;
-    }
     #[cfg(windows)]
-    embed_resources();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        embed_resources();
+    }
 }
 
 #[cfg(windows)]

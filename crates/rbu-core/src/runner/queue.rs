@@ -1,16 +1,20 @@
 //! Sequential and parallel uninstall queue with a structured event stream.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::command::{parse_command, quiet_override_tokens, CommandSpec};
+use crate::command::{
+    is_plain_program_name, parse_command, program_location, quiet_override_tokens, CommandSpec,
+    ProgramLocation,
+};
 use crate::hooks::{run_hook_with_cancel, validate_hook, HookConfig, HookPhase};
 use crate::model::{AppEntry, AppSource, InstallerType};
+use crate::paths::SystemPaths;
 use crate::ports::{FileSystem, RegistryReader, RestorePointService};
 use crate::runner::events::{
     QueueControl, QueueEvent, QueueEvents, QueueItemStatus, QueueResult, QueueSummary,
@@ -178,6 +182,8 @@ pub struct RunnerDeps {
     pub sleeper: Arc<dyn Sleeper>,
     /// Whether the current RBU process is elevated.
     pub elevated: bool,
+    /// Well-known folders, for the roots a bare uninstaller name is trusted in.
+    pub paths: SystemPaths,
 }
 
 /// Bulk uninstall state machine.
@@ -953,14 +959,33 @@ fn command_for(app: &AppEntry, shared: &Shared) -> Result<(CommandSpec, bool), S
     if parsed.program.as_os_str().is_empty() {
         return Err("uninstall command has no executable".into());
     }
-    if !parsed.program_exists
-        && parsed.program.components().count() > 1
-        && !parsed.program.as_os_str().to_string_lossy().contains('%')
-    {
-        return Err(format!(
-            "uninstaller not found: {}",
-            parsed.program.display()
-        ));
+    // A relative program (`bin\uninstall.exe`, `.\uninstall.exe`, `C:un.exe`)
+    // is located through the current directory and the loader's search order,
+    // neither of which the entry controls: refused rather than guessed. A bare
+    // name is joined to a search directory, so it has to be a plain file name.
+    match program_location(&parsed.program) {
+        ProgramLocation::Relative => {
+            return Err(format!(
+                "uninstaller program must be an absolute path or a bare name, not a path relative to the current directory: {}",
+                parsed.program.display()
+            ));
+        }
+        ProgramLocation::Bare if !is_plain_program_name(&parsed.program) => {
+            return Err(format!(
+                "uninstaller program is not a usable file name: {}",
+                parsed.program.display()
+            ));
+        }
+        ProgramLocation::Absolute
+            if !parsed.program_exists
+                && !parsed.program.as_os_str().to_string_lossy().contains('%') =>
+        {
+            return Err(format!(
+                "uninstaller not found: {}",
+                parsed.program.display()
+            ));
+        }
+        _ => {}
     }
 
     let working_directory = app
@@ -970,6 +995,12 @@ fn command_for(app: &AppEntry, shared: &Shared) -> Result<(CommandSpec, bool), S
         .cloned();
     let mut spec = CommandSpec::from_parsed(&parsed);
     spec.working_directory = working_directory;
+    // The package manager's name proves nothing about the executable it
+    // starts: `winget` is trusted in the folders WinGet itself lives in, not
+    // in whichever `PATH` entry comes first. The same holds for any bare name
+    // in a registry uninstall string, which may only start from the
+    // application's own folder or the Windows directory.
+    spec.owner_roots = Some(owner_roots(app, &shared.deps.paths));
     // Quiet overrides only make sense for a silent run: the user is supplying
     // the silent switches the installer could not be classified for. They go
     // straight into argv, never through a shell, and they turn the interactive
@@ -989,6 +1020,31 @@ fn command_for(app: &AppEntry, shared: &Shared) -> Result<(CommandSpec, bool), S
         }
     }
     Ok((spec, interactive && !overridden))
+}
+
+/// Folders a bare program name in `app`'s uninstall command may start from.
+pub fn owner_roots(app: &AppEntry, paths: &SystemPaths) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = app.install_location.iter().cloned().collect();
+    let manager: Vec<Option<PathBuf>> = match app.source {
+        AppSource::Winget => vec![paths
+            .local_appdata
+            .as_ref()
+            .map(|root| root.join(r"Microsoft\WindowsApps"))],
+        AppSource::Scoop => vec![
+            paths.scoop_root.as_ref().map(|root| root.join("shims")),
+            paths
+                .scoop_root
+                .as_ref()
+                .map(|root| root.join(r"apps\scoop\current")),
+        ],
+        AppSource::Chocolatey => vec![paths
+            .chocolatey_lib
+            .as_ref()
+            .and_then(|lib| lib.parent().map(|root| root.join("bin")))],
+        _ => Vec::new(),
+    };
+    roots.extend(manager.into_iter().flatten());
+    roots
 }
 
 /// Outcome of one launched process, distinguishing control-driven stops from
@@ -1563,10 +1619,58 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_silent_argument, removal_verified, SILENT_FLAGS};
+    use super::{is_silent_argument, owner_roots, removal_verified, SILENT_FLAGS};
     use crate::model::{AppEntry, AppSource};
+    use crate::paths::SystemPaths;
     use crate::ports::{FileSystem, RegistryReader};
     use crate::test_support::{InMemoryFileSystem, MockRegistry};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn owner_roots_follow_the_entry_source_not_the_program_name() {
+        let paths = SystemPaths::for_test(Path::new(r"C:\RBU"));
+        let mut app = AppEntry::new("demo", "Demo", AppSource::Registry);
+        app.install_location = Some(PathBuf::from(r"C:\Program Files\Demo"));
+        assert_eq!(
+            owner_roots(&app, &paths),
+            [PathBuf::from(r"C:\Program Files\Demo")],
+            "a registry entry trusts its own folder only"
+        );
+
+        app.source = AppSource::Winget;
+        assert_eq!(
+            owner_roots(&app, &paths),
+            [
+                PathBuf::from(r"C:\Program Files\Demo"),
+                PathBuf::from(r"C:\RBU\LocalAppData\Microsoft\WindowsApps"),
+            ]
+        );
+        app.source = AppSource::Scoop;
+        assert_eq!(
+            owner_roots(&app, &paths),
+            [
+                PathBuf::from(r"C:\Program Files\Demo"),
+                PathBuf::from(r"C:\RBU\scoop\shims"),
+                PathBuf::from(r"C:\RBU\scoop\apps\scoop\current"),
+            ]
+        );
+        app.source = AppSource::Chocolatey;
+        assert_eq!(
+            owner_roots(&app, &paths),
+            [
+                PathBuf::from(r"C:\Program Files\Demo"),
+                PathBuf::from(r"C:\RBU\ProgramData\chocolatey\bin"),
+            ]
+        );
+
+        // Nothing known about where the app lives: no folder is trusted.
+        app.source = AppSource::Winget;
+        app.install_location = None;
+        assert_eq!(
+            owner_roots(&app, &SystemPaths::default()),
+            Vec::<PathBuf>::new()
+        );
+    }
 
     #[test]
     fn removal_verification_rejects_missing_evidence() {

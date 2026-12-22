@@ -1,8 +1,10 @@
 //! Pure force-uninstall eligibility rules shared by the UI and the worker.
 
 use crate::model::{AppEntry, AppSource, InstallerType};
+use crate::paths::SystemPaths;
+use crate::safety::PathProtection;
 
-/// Reason a discovered app cannot be force-uninstalled.
+/// Reason an app cannot be force-uninstalled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForceIneligibility {
     Protected,
@@ -16,10 +18,22 @@ pub enum ForceIneligibility {
 
 /// Check whether an app is eligible for force (manual) uninstall.
 ///
-/// Pure: never touches the filesystem; only metadata on `app` and the caller's
-/// protected-id set decides. Ordering is deliberate so the most specific safety
-/// reason wins.
+/// Same rules as [`force_eligibility_with_paths`], with the system roots read
+/// from the current process environment. Ordering is deliberate so the most
+/// specific safety reason wins.
 pub fn force_eligibility(app: &AppEntry, is_protected: bool) -> Result<(), ForceIneligibility> {
+    force_eligibility_with_paths(app, is_protected, &SystemPaths::detect())
+}
+
+/// Check whether an app is eligible for force (manual) uninstall.
+///
+/// Pure: never touches the filesystem; only metadata on `app`, the caller's
+/// protected-id set and the supplied system roots decide.
+pub fn force_eligibility_with_paths(
+    app: &AppEntry,
+    is_protected: bool,
+    paths: &SystemPaths,
+) -> Result<(), ForceIneligibility> {
     if is_protected {
         return Err(ForceIneligibility::Protected);
     }
@@ -42,30 +56,16 @@ pub fn force_eligibility(app: &AppEntry, is_protected: bool) -> Result<(), Force
     {
         return Err(ForceIneligibility::NoInstallLocation);
     }
+    // The same policy the leftover cleaner applies later, so the Force
+    // pre-check and cleanup agree on every machine, including one whose
+    // system folders are not on `C:`. It refuses a drive or share root and
+    // any location that equals or contains a protected Windows or user root.
     if app.install_location.as_deref().is_some_and(|path| {
-        let key = crate::util::normalize_path_key(path);
-        is_shared_or_system_root(&key)
+        PathProtection::new(paths).is_protected_root(&crate::util::normalize_path_key(path))
     }) {
         return Err(ForceIneligibility::SharedSystemLocation);
     }
     Ok(())
-}
-
-/// Exact shared/system roots must never be fed to the leftover cleaner as an
-/// app install directory: removing one could wipe unrelated software or Windows.
-fn is_shared_or_system_root(normalized_key: &str) -> bool {
-    let bytes = normalized_key.as_bytes();
-    let drive_root =
-        bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
-    drive_root
-        || matches!(
-            normalized_key,
-            r"c:\program files"
-                | r"c:\program files (x86)"
-                | r"c:\windows"
-                | r"c:\programdata"
-                | r"c:\program files\common files"
-        )
 }
 
 #[cfg(test)]
@@ -190,6 +190,37 @@ mod tests {
                 "app subfolder {location} must stay eligible"
             );
         }
+    }
+
+    #[test]
+    fn relocated_and_user_roots_follow_the_shared_policy() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut paths = SystemPaths::for_test(temp.path());
+        paths.program_files = Some(std::path::PathBuf::from(r"D:\Program Files"));
+        paths.program_files_x86 = None;
+        paths.local_appdata = Some(std::path::PathBuf::from(r"E:\LocalAppData"));
+        paths.public_root = Some(std::path::PathBuf::from(r"C:\Users\Public"));
+
+        // Roots the old hard-coded `C:` list did not know about.
+        for location in [
+            r"D:\Program Files",
+            r"E:\LocalAppData",
+            r"C:\Users",
+            r"\\server\share",
+        ] {
+            let entry = app(AppSource::Registry, InstallerType::Unknown, Some(location));
+            assert_eq!(
+                force_eligibility_with_paths(&entry, false, &paths),
+                Err(ForceIneligibility::SharedSystemLocation),
+                "{location}"
+            );
+        }
+        let inside = app(
+            AppSource::Registry,
+            InstallerType::Unknown,
+            Some(r"D:\Program Files\Alpha"),
+        );
+        assert_eq!(force_eligibility_with_paths(&inside, false, &paths), Ok(()));
     }
 
     #[test]

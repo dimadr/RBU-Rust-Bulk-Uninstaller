@@ -30,10 +30,18 @@ impl Sha256Digest {
 /// Digest a file in fixed-size chunks; never loads the whole archive.
 pub fn sha256_file(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
+    sha256_reader(&mut file)
+}
+
+/// Digest everything `reader` yields in fixed-size chunks.
+///
+/// Callers that hold a locked handle to a payload hash through it, so the bytes
+/// that are verified are exactly the bytes that handle pins.
+pub fn sha256_reader<R: Read + ?Sized>(reader: &mut R) -> io::Result<String> {
     let mut hasher = Sha256Digest::new();
     let mut buffer = vec![0_u8; CHUNK];
     loop {
-        let read = file.read(&mut buffer)?;
+        let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
         }

@@ -93,11 +93,41 @@ impl RegistryValue {
     }
 }
 
-/// Read-only registry access. The Windows implementation expands
-/// `REG_EXPAND_SZ` values and strips trailing NUL characters.
+/// Windows registry value type codes, as stored in `REG_VALUE_TYPE`.
+pub mod reg_type {
+    pub const REG_SZ: u32 = 1;
+    pub const REG_EXPAND_SZ: u32 = 2;
+    pub const REG_BINARY: u32 = 3;
+    pub const REG_DWORD: u32 = 4;
+    pub const REG_MULTI_SZ: u32 = 7;
+    pub const REG_QWORD: u32 = 11;
+}
+
+/// A registry value exactly as the registry stores it.
+///
+/// Backups are built from these: the type code and the bytes survive a
+/// round trip, unlike the decoded [`RegistryValue`] that the interface reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryRawValue {
+    pub name: String,
+    /// The Windows `REG_*` type code of the value.
+    pub kind: u32,
+    /// The value data, verbatim, including terminators and unexpanded `%VAR%`.
+    pub bytes: Vec<u8>,
+}
+
+/// Read-only registry access.
+///
+/// `values` returns a decoded view for the interface: it expands
+/// `REG_EXPAND_SZ` and strips trailing NUL characters. Anything that must
+/// reproduce the data later — a backup, an export — reads `raw_values` instead;
+/// there is deliberately no default implementation that would quietly fall
+/// back to the lossy view.
 pub trait RegistryReader: Send + Sync {
     fn subkeys(&self, key: &RegistryKey) -> Result<Vec<String>, RegistryError>;
     fn values(&self, key: &RegistryKey) -> Result<Vec<RegistryValue>, RegistryError>;
+    /// Every value of `key` with its stored type code and unmodified bytes.
+    fn raw_values(&self, key: &RegistryKey) -> Result<Vec<RegistryRawValue>, RegistryError>;
 
     /// Whether a key exists. Implementations should distinguish "not found"
     /// from access denied instead of treating both as missing.
@@ -156,15 +186,13 @@ pub trait FileSystem: Send + Sync {
 
     /// True for symlinks, junctions and other reparse points. Safety checks
     /// must never descend through them.
-    fn is_reparse_point(&self, path: &Path) -> bool {
-        let _ = path;
-        false
-    }
+    ///
+    /// Required on purpose: a default of `false` would let an implementation
+    /// that forgot to look pass every reparse-point guard.
+    fn is_reparse_point(&self, path: &Path) -> bool;
 
-    /// Resolve a path without the `\\?\` prefix. Defaults to the input.
-    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
-        Ok(path.to_path_buf())
-    }
+    /// Resolve a path without the `\\?\` prefix.
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf>;
 
     /// Read directory entries with inline type, reparse-point, and size metadata.
     /// Avoids extra per-entry stat calls when the OS directory listing provides them.
@@ -398,6 +426,11 @@ pub enum RebootDeleteErrorKind {
     InvalidPath,
     /// The tree is deeper or larger than a boot-time rename list may hold.
     TooLarge,
+    /// Deletion on reboot is switched off in this build. `MOVEFILE_DELAY_UNTIL_REBOOT`
+    /// replays a path string at boot, so a parent swapped after the check would
+    /// redirect it; until a mechanism bound to the file's identity exists, the
+    /// platform layer refuses every request.
+    Disabled,
     /// Any other Win32 failure.
     Io,
 }
@@ -430,6 +463,20 @@ impl RebootDeleteError {
     pub fn is_elevation_required(&self) -> bool {
         self.kind == RebootDeleteErrorKind::ElevationRequired
     }
+
+    /// The refusal every platform deleter returns while reboot deletion is
+    /// switched off.
+    pub fn disabled(path: &Path) -> Self {
+        Self::new(
+            RebootDeleteErrorKind::Disabled,
+            0,
+            format!(
+                "deleting {} on reboot is disabled: a boot-time delete follows \
+                 whatever sits at that path when the machine restarts",
+                path.display()
+            ),
+        )
+    }
 }
 
 /// Resolves the target of a Windows shortcut.
@@ -453,10 +500,19 @@ impl ShortcutError {
     }
 }
 
-/// Small writable seam for backup and manifest files.
+/// Writable seam for backup and manifest files.
+///
+/// Both `create_dir_new` and `write_new` refuse an existing target, so two
+/// runs can never share a directory or overwrite each other's backup. They are
+/// required: no implementation may silently reuse a path.
 pub trait FileWriter: Send + Sync {
     fn create_dir_all(&self, path: &Path) -> io::Result<()>;
+    /// Create `path` as a new directory; `AlreadyExists` when it exists.
+    fn create_dir_new(&self, path: &Path) -> io::Result<()>;
+    /// Overwrite `path` with `bytes`.
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+    /// Create `path` with `bytes`; `AlreadyExists` when it exists.
+    fn write_new(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -467,8 +523,26 @@ impl FileWriter for RealFileWriter {
         std::fs::create_dir_all(path)
     }
 
+    fn create_dir_new(&self, path: &Path) -> io::Result<()> {
+        std::fs::create_dir(path)
+    }
+
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         std::fs::write(path, bytes)
+    }
+
+    fn write_new(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        let result = file.write_all(bytes);
+        if result.is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+        }
+        result
     }
 }
 
@@ -558,6 +632,10 @@ pub trait RestorePointService: Send + Sync {
 pub enum KnownFolder {
     Desktop,
     Documents,
+    Downloads,
+    Pictures,
+    Videos,
+    Music,
     StartupUser,
     StartupCommon,
 }

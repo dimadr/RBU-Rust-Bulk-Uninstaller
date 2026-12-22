@@ -61,13 +61,12 @@ pub fn requires_elevation(app: &AppEntry) -> bool {
 
 /// The per-run backup folder that holds the mandatory `.reg` exports.
 ///
-/// Both frontends derive it the same way, so two runs never silently share a
-/// directory and a later run cannot overwrite an earlier backup.
+/// Both frontends derive it the same way: `<unix seconds>` keeps the folders
+/// readable and sorted, the token makes a second run in the same second — or a
+/// clock that stepped back — use a different folder instead of overwriting an
+/// earlier backup.
 pub fn backup_directory(local_appdata: &Path, timestamp: u64) -> PathBuf {
-    local_appdata
-        .join("rbu")
-        .join("backups")
-        .join(format!("dead-registry-{timestamp}"))
+    crate::staging::backup_run_directory_at(local_appdata, "dead-registry", timestamp)
 }
 
 /// Remove validated dead keys. Each key is backed up first; if its backup
@@ -225,15 +224,17 @@ mod tests {
     #[test]
     fn backup_directory_is_per_run_and_under_local_appdata() {
         let root = Path::new(r"C:\Users\demo\AppData\Local");
-        assert_eq!(
-            backup_directory(root, 1_700_000_000),
-            root.join("rbu")
-                .join("backups")
-                .join("dead-registry-1700000000")
-        );
+        let backups = root.join("rbu").join("backups");
+        for timestamp in [1_700_000_000u64, 1_700_000_000] {
+            let directory = backup_directory(root, timestamp);
+            assert_eq!(directory.parent(), Some(backups.as_path()));
+            let name = directory.file_name().unwrap().to_string_lossy();
+            assert!(name.starts_with("dead-registry-1700000000-"), "{name}");
+        }
+        // Two runs in the same second never share a folder.
         assert_ne!(
-            backup_directory(root, 1),
-            backup_directory(root, 2),
+            backup_directory(root, 1_700_000_000),
+            backup_directory(root, 1_700_000_000),
             "two runs must not share a backup folder"
         );
     }
@@ -264,7 +265,15 @@ mod tests {
             Err(std::io::Error::other("disk full"))
         }
 
+        fn create_dir_new(&self, _path: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::other("disk full"))
+        }
+
         fn write(&self, _path: &Path, _bytes: &[u8]) -> std::io::Result<()> {
+            Err(std::io::Error::other("disk full"))
+        }
+
+        fn write_new(&self, _path: &Path, _bytes: &[u8]) -> std::io::Result<()> {
             Err(std::io::Error::other("disk full"))
         }
     }
@@ -279,7 +288,15 @@ mod tests {
             Ok(())
         }
 
-        fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        fn create_dir_new(&self, _path: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn write(&self, _path: &Path, _bytes: &[u8]) -> std::io::Result<()> {
+            unreachable!("the backup writer only creates new files")
+        }
+
+        fn write_new(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             self.files
                 .lock()
                 .unwrap()

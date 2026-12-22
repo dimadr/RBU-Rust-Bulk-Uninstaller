@@ -131,7 +131,10 @@ pub fn sort_indices(entries: &[StartupEntry], indices: &mut [usize], sort: Start
 
 /// Whitespace-separated terms, all of which must appear in the entry.
 fn search_terms(query: &str) -> Vec<String> {
-    query.split_whitespace().map(str::to_lowercase).collect()
+    query
+        .split_whitespace()
+        .map(rbu_core::util::fold_case)
+        .collect()
 }
 
 fn matches_search(entry: &StartupEntry, terms: &[String]) -> bool {
@@ -146,8 +149,8 @@ fn matches_search(entry: &StartupEntry, terms: &[String]) -> bool {
         entry.location,
         source_label(entry.source),
         scope_label(entry.scope)
-    )
-    .to_lowercase();
+    );
+    let haystack = rbu_core::util::fold_case(&haystack);
     terms.iter().all(|term| haystack.contains(term))
 }
 
@@ -508,7 +511,7 @@ mod tests {
     fn names(entries: &[StartupEntry], indices: &[usize]) -> Vec<String> {
         indices
             .iter()
-            .map(|index| entries[*index].name.to_lowercase())
+            .map(|index| rbu_core::util::fold_case(&entries[*index].name))
             .collect()
     }
 

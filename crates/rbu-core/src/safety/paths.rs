@@ -104,6 +104,20 @@ impl PathProtection {
                 critical_paths.push(profile.join(folder));
             }
         }
+        // The resolved location wins over the `<profile>\<name>` guess: a user
+        // data folder moved to another drive or under OneDrive is still user
+        // data, and must still be protected where it actually lives.
+        critical_paths.extend(
+            [
+                &paths.downloads,
+                &paths.pictures,
+                &paths.videos,
+                &paths.music,
+            ]
+            .into_iter()
+            .flatten()
+            .cloned(),
+        );
         if let Some(users) = paths.public_root.as_ref().and_then(|root| root.parent()) {
             critical_paths.push(users.to_path_buf());
         }
@@ -159,6 +173,16 @@ impl PathProtection {
                 user_data.push((folder, format!("{profile}\\{folder}")));
             }
         }
+        for (label, path) in [
+            ("downloads", &paths.downloads),
+            ("pictures", &paths.pictures),
+            ("videos", &paths.videos),
+            ("music", &paths.music),
+        ] {
+            if let Some(root) = path {
+                user_data.push((label, normalize_path_key(root)));
+            }
+        }
 
         let shortcut_roots = [
             paths.start_menu_user.as_ref(),
@@ -180,6 +204,21 @@ impl PathProtection {
             user_data,
             shortcut_roots,
         }
+    }
+
+    /// True when `key` is a drive or share root, or is equal to or above any
+    /// protected Windows or user root.
+    ///
+    /// The one definition of "too broad to be an application location" shared
+    /// by the cleanup engine, Force eligibility and the drag-and-drop matcher,
+    /// so the pre-checks can never admit what cleanup later refuses — or the
+    /// reverse — on a machine whose system folders are not in their default
+    /// places. `key` is the caller's [`normalize_path_key`] of the candidate.
+    pub fn is_protected_root(&self, key: &str) -> bool {
+        is_drive_root(key)
+            || self.critical.iter().any(|(_, root_key)| {
+                key == root_key.as_str() || (!key.is_empty() && is_path_child(root_key, key))
+            })
     }
 
     /// Why a path is protected, or `None` when it is a legitimate candidate.
@@ -493,6 +532,52 @@ mod tests {
                 )
                 .hard_blocked
         );
+    }
+
+    #[test]
+    fn protects_redirected_downloads_pictures_videos_and_music() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut paths = SystemPaths::for_test(temp.path());
+        paths.downloads = Some(PathBuf::from(r"D:\Media\Downloads"));
+        paths.music = Some(temp.path().join(r"OneDrive\Music"));
+        let fs = InMemoryFileSystem::new();
+        let remaining = [];
+        let safety = SafetyEngine::new(&fs, &paths, &remaining);
+        let app = AppEntry::new("a", "Demo", AppSource::Registry);
+
+        // A bogus install location that is really a user data folder.
+        for path in [
+            PathBuf::from(r"D:\Media\Downloads"),
+            PathBuf::from(r"D:\Media\Downloads\App"),
+            paths.music.clone().unwrap(),
+        ] {
+            let report = safety.assess_path(&app, &path, &PathRole::InstallDirectory);
+            assert!(report.hard_blocked, "{} should be blocked", path.display());
+        }
+    }
+
+    #[test]
+    fn is_protected_root_covers_relocated_system_roots_and_user_roots() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let mut paths = SystemPaths::for_test(temp.path());
+        paths.program_files = Some(PathBuf::from(r"D:\Program Files"));
+        paths.program_files_x86 = None;
+        let protection = PathProtection::new(&paths);
+
+        let key = |path: &str| normalize_path_key(Path::new(path));
+        for path in [
+            r"D:\Program Files",
+            r"d:\program files\",
+            r"C:\",
+            r"D:\",
+            r"\\server\share",
+        ] {
+            assert!(protection.is_protected_root(&key(path)), "{path}");
+        }
+        // A relocated root is no longer protected by its default location…
+        assert!(!protection.is_protected_root(&key(r"C:\Program Files")));
+        // …and an application folder below a root stays eligible.
+        assert!(!protection.is_protected_root(&key(r"D:\Program Files\Demo")));
     }
 
     #[test]
