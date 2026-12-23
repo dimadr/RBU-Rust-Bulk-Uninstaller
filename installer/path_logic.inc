@@ -29,8 +29,13 @@ type
   end;
 
 function BackslashCount(const Value: String): Integer;
+var
+  Index: Integer;
 begin
-  Result := Length(Value) - Length(StringReplace(Value, '\', '', [rfReplaceAll]));
+  Result := 0;
+  for Index := 1 to Length(Value) do
+    if Value[Index] = '\' then
+      Result := Result + 1;
 end;
 
 { The entry without quotes and without trailing backslashes, except on a root. }
