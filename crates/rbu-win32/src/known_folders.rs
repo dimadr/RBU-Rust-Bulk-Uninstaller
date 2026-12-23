@@ -4,8 +4,9 @@ use rbu_core::ports::{KnownFolder, KnownFolderError, KnownFolders};
 use windows::core::{Error as CoreError, GUID, HRESULT, PWSTR};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
-    FOLDERID_CommonStartup, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Startup,
-    SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+    FOLDERID_CommonStartup, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
+    FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Startup, FOLDERID_Videos, SHGetKnownFolderPath,
+    KF_FLAG_DEFAULT,
 };
 
 use crate::error::Win32Error;
@@ -56,6 +57,10 @@ impl KnownFolders for Win32KnownFolders {
         let id = match folder {
             KnownFolder::Desktop => &FOLDERID_Desktop,
             KnownFolder::Documents => &FOLDERID_Documents,
+            KnownFolder::Downloads => &FOLDERID_Downloads,
+            KnownFolder::Pictures => &FOLDERID_Pictures,
+            KnownFolder::Videos => &FOLDERID_Videos,
+            KnownFolder::Music => &FOLDERID_Music,
             KnownFolder::StartupUser => &FOLDERID_Startup,
             KnownFolder::StartupCommon => &FOLDERID_CommonStartup,
         };

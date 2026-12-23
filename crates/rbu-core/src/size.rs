@@ -183,6 +183,10 @@ mod tests {
             self.reparse.contains(path)
         }
 
+        fn canonicalize(&self, path: &Path) -> io::Result<std::path::PathBuf> {
+            Ok(path.to_path_buf())
+        }
+
         fn read_dir_meta(&self, path: &Path) -> io::Result<Vec<DirEntryMeta>> {
             if self.read_errors.contains(path) {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "mock"));

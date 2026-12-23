@@ -258,6 +258,25 @@ fn uninstall_help_documents_the_opt_in_reboot_fallback() {
 }
 
 #[test]
+fn reboot_fallback_is_refused_as_disabled_before_anything_runs() {
+    // With its prerequisite present the flag parses, and is then refused.
+    let output = run(&[
+        "uninstall",
+        "--schedule-reboot-delete",
+        "--remove-junk",
+        "very-good",
+        "--dry-run",
+        "--json",
+        "app-1",
+    ]);
+    assert_eq!(code(&output), 2);
+    assert!(output.stdout.is_empty(), "usage errors never emit JSON");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("disabled"), "stderr: {stderr}");
+    assert!(!stderr.contains("--remove-junk"), "stderr: {stderr}");
+}
+
+#[test]
 fn reboot_fallback_requires_leftover_cleanup() {
     // Nothing to schedule unless the run also asks for leftover cleanup.
     let output = run(&["uninstall", "--schedule-reboot-delete", "--json", "app-1"]);

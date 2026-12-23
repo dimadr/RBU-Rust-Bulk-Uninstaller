@@ -20,6 +20,32 @@ pub fn staging_root() -> Option<PathBuf> {
     crate::paths::rbu_local_dir().map(|root| root.join("staging"))
 }
 
+/// `<prefix>-<unix seconds>-<token>`: the name of one per-operation folder.
+///
+/// Seconds alone do not make the name unique: two runs in the same second, or
+/// a clock that stepped back, would build the same path and overwrite each
+/// other's backup. The token is unguessable and never repeats, while the
+/// timestamp keeps the folders readable and sorted.
+pub fn run_directory_name(prefix: &str, unix_seconds: u64) -> String {
+    format!("{prefix}-{unix_seconds}-{}", unique_token())
+}
+
+/// `%LOCALAPPDATA%\rbu\backups\<prefix>-<unix seconds>-<token>`.
+pub fn backup_run_directory_at(local_appdata: &Path, prefix: &str, unix_seconds: u64) -> PathBuf {
+    local_appdata
+        .join("rbu")
+        .join("backups")
+        .join(run_directory_name(prefix, unix_seconds))
+}
+
+/// [`backup_run_directory_at`] for the current time.
+pub fn backup_run_directory(local_appdata: &Path, prefix: &str) -> PathBuf {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    backup_run_directory_at(local_appdata, prefix, seconds)
+}
+
 /// Create and write a brand-new file whose name cannot be guessed in advance.
 ///
 /// Returns the path of the file that was actually created. A name that already
@@ -79,7 +105,7 @@ pub fn create_staged_dir(parent: &Path, prefix: &str) -> io::Result<PathBuf> {
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// A per-process random token: OS-seeded hasher keys plus a counter.
-fn unique_token() -> String {
+pub fn unique_token() -> String {
     use std::hash::{BuildHasher, Hasher};
 
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
@@ -158,6 +184,28 @@ mod tests {
         let second = create_staged_dir(dir.path(), "update").unwrap();
         assert_ne!(first, second);
         assert!(first.is_dir() && second.is_dir());
+    }
+
+    #[test]
+    fn backup_run_directories_never_collide_for_the_same_second() {
+        let root = Path::new(r"C:\Users\demo\AppData\Local");
+        // A fixed clock: two runs in one second must still get two folders.
+        let first = backup_run_directory_at(root, "uninstall", 1_700_000_000);
+        let second = backup_run_directory_at(root, "uninstall", 1_700_000_000);
+        assert_ne!(first, second);
+        for path in [&first, &second] {
+            assert_eq!(
+                path.parent(),
+                Some(root.join("rbu").join("backups").as_path())
+            );
+            let name = path.file_name().unwrap().to_string_lossy();
+            assert!(name.starts_with("uninstall-1700000000-"), "{name}");
+        }
+        // A clock that stepped back reuses the second, never the folder.
+        assert_ne!(
+            backup_run_directory_at(root, "uninstall", 1_600_000_000),
+            first
+        );
     }
 
     #[cfg(windows)]

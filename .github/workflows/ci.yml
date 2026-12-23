@@ -20,28 +20,207 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: aarch64-pc-windows-msvc
 
       - uses: Swatinem/rust-cache@v2
 
       - name: Format
         run: cargo fmt --check
 
-      - name: Clippy
+      - name: Clippy (x64)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Test
-        run: cargo test --workspace --locked
+      - name: Clippy (ARM64)
+        run: cargo clippy --workspace --all-targets --locked --target aarch64-pc-windows-msvc -- -D warnings
 
-  arm64-check:
-    runs-on: windows-latest
+      - name: Test (x64)
+        run: cargo test --workspace --locked --no-fail-fast
+
+  arm64-test:
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test (ARM64)
+        run: cargo test --workspace --locked --no-fail-fast
+
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-pc-windows-msvc
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Check ARM64
-        run: cargo check --workspace --locked --target aarch64-pc-windows-msvc
+      - name: Build release binaries
+        run: cargo build --locked --release --target ${{ matrix.target }} -p rbu-gui -p rbu-cli
+
+      - name: Package portable zip
+        shell: pwsh
+        run: ./scripts/package.ps1 -Target ${{ matrix.target }} -OutputDir dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rbu-${{ matrix.target }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  installer:
+    needs: package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Free Pascal
+        shell: pwsh
+        run: |
+          $expected = '9942A8E709704E0F0AB78818D13FE6D6191B49C2244FECAB1666556DEDF00332'
+          $setup = Join-Path $env:RUNNER_TEMP 'fpc-setup.exe'
+          curl.exe -L --fail --retry 3 --retry-delay 5 --silent --show-error `
+              'https://downloads.sourceforge.net/project/freepascal/Win32/3.2.4/fpc-3.2.4.win32.and.win64.exe' `
+              --output $setup
+          if ($LASTEXITCODE -ne 0) {
+              throw 'The Free Pascal installer could not be downloaded.'
+          }
+          $actual = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash
+          if ($actual -ne $expected) {
+              throw "Unexpected Free Pascal installer: SHA256 $actual."
+          }
+          $install = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="C:\FPC"' -Wait -PassThru
+          if ($install.ExitCode -ne 0) {
+              throw "Free Pascal setup exited with $($install.ExitCode)."
+          }
+          $fpc = Get-ChildItem 'C:\FPC' -Recurse -Filter fpc.exe -ErrorAction SilentlyContinue |
+              Where-Object { $_.DirectoryName -like '*x86_64-win64*' } | Select-Object -First 1
+          if (-not $fpc) {
+              $fpc = Get-ChildItem 'C:\FPC' -Recurse -Filter fpc.exe -ErrorAction SilentlyContinue |
+                  Select-Object -First 1
+          }
+          if (-not $fpc) {
+              throw 'fpc.exe was not installed.'
+          }
+          Write-Host "Using Free Pascal at $($fpc.FullName)"
+          $fpc.DirectoryName | Out-File $env:GITHUB_PATH -Append
+
+      - name: PATH string-model tests
+        shell: pwsh
+        run: |
+          fpc -B -FEinstaller/tests installer/tests/path_logic_test.pas
+          if ($LASTEXITCODE -ne 0) {
+              throw 'The PATH model tests did not compile.'
+          }
+          ./installer/tests/path_logic_test.exe
+          if ($LASTEXITCODE -ne 0) {
+              throw 'The PATH model tests failed.'
+          }
+
+      - name: Update Inno Setup
+        shell: pwsh
+        run: |
+          choco upgrade innosetup --no-progress -y
+          if ($LASTEXITCODE -ne 0) {
+              throw "Chocolatey failed to install or upgrade Inno Setup."
+          }
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rbu-*-pc-windows-msvc
+          path: artifacts
+
+      - name: Extract portable archives
+        shell: pwsh
+        run: |
+          $staging = Join-Path $env:RUNNER_TEMP 'rbu-installer'
+          if (Test-Path $staging) {
+              Remove-Item -Recurse -Force $staging
+          }
+
+          $zips = Get-ChildItem -Path artifacts -Filter *.zip -Recurse
+          if (-not $zips) {
+              throw 'No portable archives were downloaded.'
+          }
+          foreach ($zip in $zips) {
+              if ($zip.Name -like '*x86_64-pc-windows-msvc*') {
+                  $arch = 'x64'
+              } elseif ($zip.Name -like '*aarch64-pc-windows-msvc*') {
+                  $arch = 'arm64'
+              } else {
+                  throw "Unexpected portable archive: $($zip.Name)"
+              }
+              Expand-Archive -LiteralPath $zip.FullName -DestinationPath (Join-Path $staging $arch) -Force
+          }
+
+      - name: Build x64 installer (ISCC)
+        shell: pwsh
+        run: |
+          $gui = Get-ChildItem -Path (Join-Path $env:RUNNER_TEMP 'rbu-installer\x64') -Filter rbu-gui.exe -Recurse | Select-Object -First 1
+          if (-not $gui) {
+              throw 'rbu-gui.exe was not found in the x64 portable archive.'
+          }
+          ./scripts/build-installer.ps1 -Target x86_64-pc-windows-msvc -SourceDir $gui.DirectoryName -OutputDir dist
+
+      - name: Build ARM64 installer (ISCC)
+        shell: pwsh
+        run: |
+          $gui = Get-ChildItem -Path (Join-Path $env:RUNNER_TEMP 'rbu-installer\arm64') -Filter rbu-gui.exe -Recurse | Select-Object -First 1
+          if (-not $gui) {
+              throw 'rbu-gui.exe was not found in the ARM64 portable archive.'
+          }
+          ./scripts/build-installer.ps1 -Target aarch64-pc-windows-msvc -SourceDir $gui.DirectoryName -OutputDir dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rbu-installer-x86_64-pc-windows-msvc
+          path: dist/*-x86_64-setup.exe
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rbu-installer-aarch64-pc-windows-msvc
+          path: dist/*-aarch64-setup.exe
+          if-no-files-found: error
+
+  installer-test:
+    needs: installer
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: rbu-installer-x86_64-pc-windows-msvc
+            os: windows-latest
+          - artifact: rbu-installer-aarch64-pc-windows-msvc
+            os: windows-11-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: installer
+
+      - name: Install, update and uninstall silently, checking PATH
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem -Path installer -Filter '*-setup.exe' | Select-Object -First 1
+          if (-not $setup) {
+              throw 'The installer was not downloaded.'
+          }
+          ./scripts/test-installer.ps1 -Installer $setup.FullName

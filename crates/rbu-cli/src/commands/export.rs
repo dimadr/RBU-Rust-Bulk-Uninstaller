@@ -22,10 +22,19 @@ pub fn run(args: ExportArgs, context: &Context) -> Result<ExitStatus, CommandErr
     // selection export, so both surfaces write the same columns and the same
     // JSON shape.
     let bytes = if extension.as_deref() == Some("json") {
-        rbu_core::json_bytes(&report.apps).map_err(|error| {
+        // The whole report, provider failures included: a file that lists
+        // applications without saying which providers failed to run looks
+        // complete when it is not.
+        rbu_core::json_bytes(&report).map_err(|error| {
             CommandError::fatal(format!("failed to encode JSON: {error}"), false)
         })?
     } else {
+        if !report.failures.is_empty() {
+            eprintln!(
+                "warning: CSV holds the application list only; {} provider failure(s) from this run are not in it, export .json to keep them",
+                report.failures.len()
+            );
+        }
         rbu_core::csv_bytes(&report.apps)
     };
 

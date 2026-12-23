@@ -443,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn the_done_screen_offers_the_reboot_action_with_its_count_and_elevation() {
+    fn the_done_screen_keeps_locked_leftovers_and_offers_no_reboot_delete() {
         use crate::state::wizard::{sample_candidate, WizardState};
         use crate::test_support::{paint, texts, THEMES};
         use rbu_core::{CleanupReport, CleanupResult, CleanupStatus, ConfidenceLevel, JunkKind};
@@ -480,15 +480,18 @@ mod tests {
                 let _ = super::done::show(ui, &mut wizard, &commands, false, &dead);
             });
             let labels: Vec<String> = texts(&shapes).into_iter().map(|(label, _)| label).collect();
+            let shown = labels.join(" ");
             assert!(
-                labels
-                    .iter()
-                    .any(|label| label == "Schedule 1 locked file(s) for deletion on reboot"),
-                "{theme_setting:?}: the opt-in action must name the exact count: {labels:?}"
+                shown.contains("1 leftover(s) are held open by a running process"),
+                "{theme_setting:?}: the kept leftovers must be named with their count: {shown}"
             );
             assert!(
-                labels.iter().any(|label| label.contains("administrator")),
-                "{theme_setting:?}: the elevation requirement must be visible: {labels:?}"
+                shown.contains("disabled in this build"),
+                "{theme_setting:?}: the user must learn why there is no reboot action: {shown}"
+            );
+            assert!(
+                !labels.iter().any(|label| label.starts_with("Schedule ")),
+                "{theme_setting:?}: nothing may schedule a reboot delete: {labels:?}"
             );
         }
     }

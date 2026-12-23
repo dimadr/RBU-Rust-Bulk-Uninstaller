@@ -451,7 +451,8 @@ impl CleanupEngine {
             return Some(root.clone());
         }
         let base = self.paths.local_appdata.as_ref()?.join(r"rbu\backups");
-        Some(base.join(time::OffsetDateTime::now_utc().unix_timestamp().to_string()))
+        let seconds = time::OffsetDateTime::now_utc().unix_timestamp().max(0) as u64;
+        Some(base.join(crate::staging::run_directory_name("cleanup", seconds)))
     }
 }
 

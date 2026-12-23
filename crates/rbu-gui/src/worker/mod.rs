@@ -84,8 +84,8 @@ pub enum GuiCommand {
         backup_registry: bool,
         /// The user explicitly unlocked bad-rated leftovers for this run.
         allow_risky: bool,
-        /// Opt-in reboot fallback: locked leftovers are registered for deletion
-        /// at the next reboot after their normal delete fails again.
+        /// Formerly the opt-in reboot fallback. Kept so callers compile; it is
+        /// ignored, because a boot-time delete cannot be made safe.
         schedule_reboot_delete: bool,
     },
     OpenInstallDir {
@@ -399,7 +399,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
 
     // Best-effort cleanup of updater staging left by an earlier run. This thread
     // is already off the UI path, and a locked entry is skipped silently.
-    let removed = rbu_win32::cleanup_stale_update_temp();
+    let removed = rbu_win32::cleanup_stale_update_temp() + rbu_win32::cleanup_stale_machine_swaps();
     if removed > 0 {
         tracing::debug!(removed, "removed stale updater temp entries");
     }
@@ -859,7 +859,10 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                 candidate_ids,
                 backup_registry,
                 allow_risky,
-                schedule_reboot_delete,
+                // Accepted for older callers, never acted on: the platform
+                // layer refuses every reboot delete, so asking the engine for
+                // one would only turn a kept leftover into a failure.
+                schedule_reboot_delete: _,
             } => {
                 let Some(context) = cleanup_context.as_ref() else {
                     emit(
@@ -903,7 +906,7 @@ fn run_worker(ctx: Context, commands: Receiver<GuiCommand>, events: Sender<GuiEv
                             .any(|candidate| candidate.confidence == ConfidenceLevel::Bad),
                     delete_mode: DeleteMode::RecycleBin,
                     permanent_fallback: false,
-                    schedule_reboot_delete,
+                    schedule_reboot_delete: false,
                     backup_root: backup_registry.then(|| runtime.backup_root()).flatten(),
                     dry_run: false,
                 };
@@ -1663,14 +1666,11 @@ where
 /// A dropped drive root or shared Windows folder is a container, not an app:
 /// matching its children would silently select unrelated applications.
 fn is_broad_drop_root(normalized_key: &str) -> bool {
-    let bytes = normalized_key.as_bytes();
-    let drive_root =
-        bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
-    drive_root
-        || matches!(
-            normalized_key,
-            r"c:\program files" | r"c:\program files (x86)" | r"c:\windows" | r"c:\programdata"
-        )
+    // The one policy cleanup and Force go by: a drive or share root, and
+    // anything at or above a system folder, wherever that folder lives. A
+    // hard-coded `C:\` list would let a relocated Program Files through.
+    let paths = rbu_core::SystemPaths::detect();
+    rbu_core::PathProtection::new(&paths).is_protected_root(normalized_key)
 }
 
 /// Resolve `explorer.exe` from `%SystemRoot%` rather than `PATH`.
@@ -1885,7 +1885,7 @@ fn export_selection(
             rbu_core::app_id_list(&ids).into_bytes()
         }
         ExportFormat::Csv => rbu_core::csv_bytes(&selected),
-        ExportFormat::Json => rbu_core::json_bytes(&selected)
+        ExportFormat::Json => rbu_core::json_bytes(&rbu_core::selection_report(&selected))
             .map_err(|error| format!("Could not encode JSON: {error}"))?,
     };
     if let Some(parent) = path

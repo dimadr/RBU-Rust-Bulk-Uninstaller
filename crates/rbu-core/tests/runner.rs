@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rbu_core::paths::SystemPaths;
 use rbu_core::runner::{
     AppxRemover, LockingProcess, ProcessControl, ProcessLauncher, ProcessOutcome, QueueControl,
     QueueEvent, QueueItemStatus, RunnerDeps, RunnerError, RunningProcess, Sleeper,
@@ -11,7 +12,7 @@ use rbu_core::runner::{
 };
 use rbu_core::{
     AppEntry, AppSource, CommandSpec, InstallerType, RealFileSystem, RegistryError, RegistryHive,
-    RegistryKey, RegistryReader, RegistryValue, RegistryView, RestorePointError,
+    RegistryKey, RegistryRawValue, RegistryReader, RegistryValue, RegistryView, RestorePointError,
     RestorePointService,
 };
 
@@ -26,6 +27,7 @@ enum Behavior {
 struct FakeLauncher {
     behaviors: Mutex<VecDeque<Behavior>>,
     launched: Mutex<Vec<String>>,
+    specs: Mutex<Vec<CommandSpec>>,
     active: Arc<AtomicUsize>,
     max_active: Arc<AtomicUsize>,
     delay: Duration,
@@ -36,6 +38,7 @@ impl FakeLauncher {
         Arc::new(Self {
             behaviors: Mutex::new(behaviors.into_iter().collect()),
             launched: Mutex::new(Vec::new()),
+            specs: Mutex::new(Vec::new()),
             active: Arc::new(AtomicUsize::new(0)),
             max_active: Arc::new(AtomicUsize::new(0)),
             delay: Duration::ZERO,
@@ -46,6 +49,7 @@ impl FakeLauncher {
         Arc::new(Self {
             behaviors: Mutex::new(self.behaviors.lock().unwrap().drain(..).collect()),
             launched: Mutex::new(Vec::new()),
+            specs: Mutex::new(Vec::new()),
             active: Arc::new(AtomicUsize::new(0)),
             max_active: Arc::new(AtomicUsize::new(0)),
             delay,
@@ -55,6 +59,11 @@ impl FakeLauncher {
     fn commands(&self) -> Vec<String> {
         self.launched.lock().unwrap().clone()
     }
+
+    /// Every launched command, with the folders that own its program.
+    fn specs(&self) -> Vec<CommandSpec> {
+        self.specs.lock().unwrap().clone()
+    }
 }
 
 impl ProcessLauncher for FakeLauncher {
@@ -63,6 +72,7 @@ impl ProcessLauncher for FakeLauncher {
             .lock()
             .unwrap()
             .push(command.command_line().to_string());
+        self.specs.lock().unwrap().push(command.clone());
         let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_active.fetch_max(current, Ordering::SeqCst);
         let behavior = self
@@ -272,6 +282,10 @@ impl RegistryReader for FakeRegistry {
     fn values(&self, _key: &RegistryKey) -> Result<Vec<RegistryValue>, RegistryError> {
         Ok(Vec::new())
     }
+
+    fn raw_values(&self, _key: &RegistryKey) -> Result<Vec<RegistryRawValue>, RegistryError> {
+        Ok(Vec::new())
+    }
 }
 
 fn deps(
@@ -305,6 +319,7 @@ fn deps_with_registry(
         fs: Arc::new(RealFileSystem),
         sleeper: Arc::new(NoSleep),
         elevated: false,
+        paths: SystemPaths::default(),
     }
 }
 
@@ -1356,6 +1371,118 @@ fn locking_process_is_terminated_when_allowed() {
     );
     assert_eq!(summary.succeeded(), 1);
     assert_eq!(control.killed.lock().unwrap().as_slice(), [42]);
+}
+
+#[test]
+fn a_program_relative_to_the_current_directory_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    for program in [
+        r".\unins000.exe",
+        r"bin\unins000.exe",
+        "C:unins000.exe",
+        r"\unins000.exe",
+    ] {
+        let mut entry = AppEntry::new("demo", "Demo", AppSource::Registry);
+        entry.installer_type = InstallerType::InnoSetup;
+        entry.install_location = Some(dir.path().to_path_buf());
+        entry.uninstall_string = Some(program.to_string());
+        entry.quiet_uninstall_string = Some(program.to_string());
+        let launcher = FakeLauncher::new([]);
+        let summary = run(
+            vec![entry],
+            UninstallOptions {
+                quiet: true,
+                ..base_options()
+            },
+            deps(
+                launcher.clone(),
+                FakeRestore::ok(),
+                FakeControl::empty(),
+                FakeAppx::new(),
+            ),
+        );
+        let result = &summary.results[0];
+        assert_eq!(result.status, QueueItemStatus::Skipped, "{program}");
+        assert!(
+            result
+                .message
+                .as_deref()
+                .unwrap_or("")
+                .contains("absolute path or a bare name"),
+            "{program}: {:?}",
+            result.message
+        );
+        assert!(launcher.commands().is_empty(), "{program}");
+    }
+}
+
+#[test]
+fn bare_uninstaller_names_carry_the_folders_that_own_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = SystemPaths {
+        local_appdata: Some(dir.path().join("LocalAppData")),
+        ..SystemPaths::default()
+    };
+
+    let mut winget = AppEntry::new("winget:Git.Git", "Git", AppSource::Winget);
+    winget.installer_type = InstallerType::Winget;
+    winget.uninstall_string = Some(r#"winget uninstall --id "Git.Git" --silent"#.into());
+    winget.quiet_uninstall_string = winget.uninstall_string.clone();
+
+    let mut registry = AppEntry::new("demo", "Demo", AppSource::Registry);
+    registry.installer_type = InstallerType::Unknown;
+    registry.install_location = Some(dir.path().join("Demo"));
+    registry.uninstall_string = Some("msiexec.exe /X{GUID}".into());
+    registry.quiet_uninstall_string = registry.uninstall_string.clone();
+
+    let launcher = FakeLauncher::new([]);
+    let summary = run(
+        vec![winget, registry],
+        UninstallOptions {
+            quiet: true,
+            ..base_options()
+        },
+        RunnerDeps {
+            paths,
+            ..deps(
+                launcher.clone(),
+                FakeRestore::ok(),
+                FakeControl::empty(),
+                FakeAppx::new(),
+            )
+        },
+    );
+    assert_eq!(summary.results.len(), 2);
+    assert!(summary
+        .results
+        .iter()
+        .all(|result| result.status == QueueItemStatus::Succeeded));
+
+    let specs = launcher.specs();
+    let winget = specs
+        .iter()
+        .find(|spec| {
+            spec.program
+                .to_string_lossy()
+                .eq_ignore_ascii_case("winget")
+        })
+        .expect("winget was launched");
+    assert_eq!(
+        winget.owner_roots.as_deref(),
+        Some([dir.path().join(r"LocalAppData\Microsoft\WindowsApps")].as_slice())
+    );
+    let msiexec = specs
+        .iter()
+        .find(|spec| {
+            spec.program
+                .to_string_lossy()
+                .eq_ignore_ascii_case("msiexec.exe")
+        })
+        .expect("msiexec was launched");
+    assert_eq!(
+        msiexec.owner_roots.as_deref(),
+        Some([dir.path().join("Demo")].as_slice())
+    );
 }
 
 #[test]

@@ -49,7 +49,7 @@ pub struct RbuApp {
     event_rx: Receiver<GuiEvent>,
     icons: IconCache,
     icon_service: IconService,
-    update_rx: Receiver<UpdateInfo>,
+    update_rx: Receiver<update::UpdateCheck>,
     update: Option<UpdateInfo>,
     update_ui: UpdateUiState,
     app_icon: egui::TextureHandle,
@@ -269,7 +269,7 @@ impl RbuApp {
                 },
             )
         };
-        Self {
+        let mut app = Self {
             model: saved.model,
             theme: saved.theme,
             pending_theme: None,
@@ -345,7 +345,11 @@ impl RbuApp {
             window_handle: 0,
             queue_dry_run: false,
             completion_notified: false,
+        };
+        if let Some(note) = update::take_swap_note() {
+            app.warnings.push(note);
         }
+        app
     }
 
     fn set_status(&mut self, text: impl Into<String>) {
@@ -479,8 +483,16 @@ impl RbuApp {
         self.apply_pending_reboot_history_update();
         self.sync_hidden_view();
         self.drain_icon_results(&ctx);
-        while let Ok(info) = self.update_rx.try_recv() {
-            self.update = Some(info);
+        while let Ok(check) = self.update_rx.try_recv() {
+            match check {
+                update::UpdateCheck::Available(info) => self.update = Some(info),
+                update::UpdateCheck::Failed(message) => {
+                    tracing::warn!("update check failed: {message}");
+                    self.set_error(format!("Update check failed: {message}"));
+                    self.warnings
+                        .push(format!("RBU could not check for updates: {message}."));
+                }
+            }
         }
         theme::apply_to_frame(
             ui,

@@ -47,6 +47,24 @@ fn init_tracing() {
 
 fn main() -> ExitCode {
     init_tracing();
+    // A portable update is finished by a helper after the updating process is
+    // gone; an unfinished one is picked up before anything else runs.
+    match rbu_win32::portable_swap_startup() {
+        Ok(rbu_win32::Startup::Helper) => return ExitCode::SUCCESS,
+        Ok(rbu_win32::Startup::Resume(message)) => {
+            eprintln!("{message}");
+            return ExitCode::from(ExitStatus::Failure.code());
+        }
+        Ok(rbu_win32::Startup::Blocked(message)) => eprintln!("warning: {message}"),
+        Ok(rbu_win32::Startup::Nothing) => {}
+        Err(error) => eprintln!("warning: could not check for an interrupted update: {error}"),
+    }
+    if let Some(result) = rbu_win32::take_swap_result() {
+        eprintln!("portable update: {}", result.message);
+    }
+    rbu_win32::cleanup_stale_update_temp();
+    rbu_win32::cleanup_stale_machine_swaps();
+
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => {

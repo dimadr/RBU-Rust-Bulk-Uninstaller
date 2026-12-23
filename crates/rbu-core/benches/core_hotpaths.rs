@@ -365,6 +365,14 @@ impl FileSystem for BenchFs {
         self.files.get(path).map(|bytes| bytes.len() as u64)
     }
 
+    fn is_reparse_point(&self, _path: &Path) -> bool {
+        false
+    }
+
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        Ok(path.to_path_buf())
+    }
+
     fn read_dir_meta(&self, path: &Path) -> io::Result<Vec<DirEntryMeta>> {
         if !self.dirs.contains(path) {
             return Err(io::Error::new(

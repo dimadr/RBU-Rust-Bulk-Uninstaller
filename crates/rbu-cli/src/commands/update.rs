@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use rbu_core::ports::ElevationService;
 use rbu_core::update::{
-    detect_install_mode, detect_scope, expected_digest, extract_zip, parse_checksums,
-    parse_latest_release, select_assets, sha256_file, Arch, AssetKind, InstallMode, InstallScope,
-    UpdateInfo, UpdatePlan, Version, RELEASE_API_URL,
+    detect_install_mode, detect_scope, expected_digest, parse_checksums, parse_latest_release,
+    select_assets, sha256_file, Arch, AssetKind, InstallMode, InstallScope, UpdateInfo, UpdatePlan,
+    Version, RELEASE_API_URL,
 };
 use rbu_win32::http::{http_download, http_get};
 use rbu_win32::Win32Elevation;
@@ -110,7 +110,10 @@ fn check_latest(
             json,
         )
     })?;
-    Ok(parse_latest_release(&body, current))
+    // A feed that cannot be trusted to describe a stable release is a failed
+    // check, never "up to date".
+    parse_latest_release(&body, current)
+        .map_err(|error| CommandError::fatal(format!("update check failed: {error}"), json))
 }
 
 /// Detect architecture, install mode, and scope of the running copy.
@@ -225,10 +228,10 @@ fn apply(
             json,
         )
     })?;
-    // Armed for every path below: download/hash failures, elevation rejection,
-    // extract/launch/spawn errors all drop it and remove `staging`. Only a
-    // successful handoff disarms it (the installer needs its payload; the
-    // portable helper removes the parent staging dir in its `finally`).
+    // Armed for every path below: download/hash failures, elevation rejection
+    // and launch errors all drop it and remove `staging`. Only a successful
+    // handoff disarms it (the installer needs its payload; the swap helper is
+    // told to remove the staging folder once it is done).
     let staging_guard = rbu_win32::StagingGuard::new(staging.clone());
     let payload = staging.join(&file_name);
     let written = http_download(
@@ -255,9 +258,9 @@ fn apply(
         ));
     }
 
+    let elevated = Win32Elevation::new().is_elevated();
     match plan.kind {
         AssetKind::Installer => {
-            let elevated = Win32Elevation::new().is_elevated();
             rbu_win32::launch_installer_checked(&payload, target.scope, elevated).map_err(
                 |error| {
                     CommandError::fatal(
@@ -283,18 +286,23 @@ fn apply(
                     json,
                 ));
             }
-            let staged = staging.join("staged");
-            extract_zip(&payload, &staged).map_err(|error| {
-                CommandError::fatal(
-                    format!("could not unpack the update archive: {error}"),
-                    json,
-                )
+            // The helper re-verifies the archive from a private folder and only
+            // then replaces files; `None` because the CLI must not relaunch
+            // itself after the swap.
+            let handoff = rbu_win32::prepare_portable_swap(
+                &payload,
+                &digest,
+                &target.dir,
+                None,
+                vec![staging.clone()],
+                elevated,
+            )
+            .map_err(|error| {
+                CommandError::fatal(format!("could not stage the file update: {error}"), json)
             })?;
-            // `None`: the CLI must not relaunch itself after the file swap.
-            rbu_win32::spawn_portable_update(&staged, &target.dir, None, std::process::id())
-                .map_err(|error| {
-                    CommandError::fatal(format!("could not start the file update: {error}"), json)
-                })?;
+            handoff.launch().map_err(|error| {
+                CommandError::fatal(format!("could not start the file update: {error}"), json)
+            })?;
             staging_guard.keep();
             Ok(Applied {
                 digest,

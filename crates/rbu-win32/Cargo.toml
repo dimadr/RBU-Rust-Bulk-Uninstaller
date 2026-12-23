@@ -10,6 +10,8 @@ repository.workspace = true
 [dependencies]
 rbu-core.workspace = true
 rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 windows = { workspace = true, features = [
@@ -23,6 +25,7 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Security_WinTrust",
     "Win32_System_ApplicationInstallationAndServicing",
@@ -33,6 +36,7 @@ windows = { workspace = true, features = [
     "Win32_System_Registry",
     "Win32_System_RestartManager",
     "Win32_System_Restore",
+    "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_TaskScheduler",
     "Win32_System_Threading",
@@ -47,3 +51,4 @@ windows = { workspace = true, features = [
 
 [dev-dependencies]
 tempfile.workspace = true
+zip.workspace = true

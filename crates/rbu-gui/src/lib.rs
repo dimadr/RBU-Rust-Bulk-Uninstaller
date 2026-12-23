@@ -46,6 +46,28 @@ fn init_tracing() {
 
 pub fn run() -> eframe::Result {
     init_tracing();
+    // A portable update is finished by a helper once this process is gone; an
+    // unfinished one is handed back to a helper before the window opens.
+    let note = match rbu_win32::portable_swap_startup() {
+        Ok(rbu_win32::Startup::Helper) => return Ok(()),
+        Ok(rbu_win32::Startup::Resume(message)) => {
+            eprintln!("{message}");
+            return Ok(());
+        }
+        Ok(rbu_win32::Startup::Blocked(message)) => Some(message),
+        Ok(rbu_win32::Startup::Nothing) => None,
+        Err(error) => Some(format!(
+            "Could not check for an interrupted update: {error}"
+        )),
+    };
+    if let Some(note) = note {
+        update::stash_swap_note(format!("Warning: {note}"));
+    }
+    if let Some(result) = rbu_win32::take_swap_result() {
+        update::stash_swap_note(format!("Portable update: {}", result.message));
+    }
+    rbu_win32::cleanup_stale_update_temp();
+    rbu_win32::cleanup_stale_machine_swaps();
     let restore = state::restart::restore_path_from_args(std::env::args_os().skip(1))
         .and_then(|path| state::restart::load_once(&path));
     // The window is created before the engine worker exists, so its placement is

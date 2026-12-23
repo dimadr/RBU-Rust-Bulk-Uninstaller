@@ -104,6 +104,7 @@ impl GuiRuntime {
             fs: self.fs.clone(),
             sleeper: self.sleeper.clone(),
             elevated: self.elevated,
+            paths: self.paths.clone(),
         }
     }
 
@@ -145,11 +146,10 @@ impl GuiRuntime {
     }
 
     pub fn backup_root(&self) -> Option<PathBuf> {
-        self.paths.local_appdata.clone().map(|root| {
-            root.join("rbu")
-                .join("backups")
-                .join(format!("gui-uninstall-{}", now_seconds()))
-        })
+        self.paths
+            .local_appdata
+            .as_deref()
+            .map(|root| rbu_core::staging::backup_run_directory(root, "gui-uninstall"))
     }
 
     pub fn dead_registry_backup_root(&self) -> Option<PathBuf> {

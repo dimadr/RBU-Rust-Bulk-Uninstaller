@@ -130,6 +130,7 @@ impl Context {
             fs: self.fs.clone(),
             sleeper: self.sleeper.clone(),
             elevated: Win32Elevation::new().is_elevated(),
+            paths: self.paths.clone(),
         }
     }
 

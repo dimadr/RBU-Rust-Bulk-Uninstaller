@@ -1,3 +1,16 @@
+## [Unreleased]
+
+### Fixed
+
+- *(core,cli,gui)* Resolve case-insensitive search and filters with Unicode case folding instead of ASCII-only lowering
+- *(core,cli,gui)* Exit with code `3` when a `.rbul` preset does not resolve completely, in `--dry-run` as well; an ambiguous preset entry is listed by name and blocks automatic execution in the CLI and the GUI
+- *(core,cli)* Export the whole report to JSON, provider failures included; CSV keeps the application list and warns about failures it cannot hold
+- *(core,win32)* Delete registry keys through handles that follow no symbolic link, refuse a `REG_LINK` inside a tree, and keep registry backups raw
+- *(core,win32,cli,gui)* Delete leftover files through handles pinned against parent substitution, recycle them with a real Restorable entry, refuse reparse points, shares and volumes without a Recycle Bin instead of falling back to permanent deletion, and disable deletion on reboot (`--schedule-reboot-delete`)
+- *(core,win32)* Start a bare uninstaller name only from the Windows directory or from the folder of the package manager that owns the entry
+- *(win32,cli,gui)* Replace the PowerShell portable update with a Rust helper that journals the swap, re-hashes the locked payload, rolls back on failure or interruption, and reports the outcome at the next start
+- *(installer)* Add to and remove from `PATH` only the entry the installer itself added, keep the `PATH` value type, and cover the logic with Free Pascal model tests and a silent install/update/uninstall check
+
 ## [0.6.2] - 2026-12-23
 
 ### ⚡ Performance

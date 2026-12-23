@@ -109,8 +109,8 @@ pub struct UninstallArgs {
     /// Terminate processes that hold an uninstaller open instead of skipping the app.
     #[arg(long)]
     pub kill_locking: bool,
-    /// Opt-in: register leftovers a running process keeps locked for deletion
-    /// at the next reboot. Requires an elevated process.
+    /// Disabled in this build: refused with a usage error. Leftovers a running
+    /// process keeps locked are skipped instead of being deleted at reboot.
     #[arg(long, requires = "remove_junk")]
     pub schedule_reboot_delete: bool,
     #[arg(long)]

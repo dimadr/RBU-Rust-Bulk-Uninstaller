@@ -31,6 +31,14 @@ struct PresetOutput {
 }
 
 pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, CommandError> {
+    // A boot-time delete follows whatever sits at a path when the machine
+    // restarts, so there is no way to make it safe against a swapped parent.
+    // The flag stays documented and is refused before anything is discovered.
+    if args.schedule_reboot_delete {
+        return Err(CommandError::usage(
+            "--schedule-reboot-delete is disabled in this build: a delete scheduled for reboot cannot be made safe. Remove the flag; locked leftovers are skipped instead",
+        ));
+    }
     if args.targets.is_empty() && args.preset.is_none() {
         return Err(CommandError::fatal(
             "provide at least one APP_ID_OR_LIST_FILE or --preset <PATH>",
@@ -54,8 +62,10 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
     }
 
     let mut preset_output = None;
+    let mut unresolved = 0;
     let selected = if let Some(path) = args.preset.as_deref() {
         let (name, selected, missing) = load_preset_selection(path, &discovered.apps, args.json)?;
+        unresolved = missing.len();
         if !missing.is_empty() && !args.json {
             eprintln!(
                 "warning: preset app(s) not installed: {}",
@@ -133,7 +143,6 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
         Some(run_cleanup(
             level,
             args.dry_run,
-            args.schedule_reboot_delete,
             &discovered.apps,
             &summary,
             context,
@@ -144,7 +153,9 @@ pub fn run(args: UninstallArgs, context: &Context) -> Result<ExitStatus, Command
     let junk = cleanup.as_ref().map(|(_, report)| report.clone());
     let cleanup_report = cleanup.map(|(cleanup, _)| cleanup);
 
-    let status = status_for(&summary, cleanup_report.as_ref(), args.dry_run);
+    // A preset that did not resolve completely leaves the run partial, in a
+    // dry run too: what was printed is not what the preset asks for.
+    let status = status_for(&summary, cleanup_report.as_ref(), args.dry_run, unresolved);
 
     if args.json {
         output::print_json(
@@ -202,6 +213,46 @@ fn select_preset_apps(
     (selected, resolution.missing)
 }
 
+/// Why a preset cannot be run as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PresetProblem {
+    /// A name fragment that fits more than one installed application.
+    Ambiguous(Vec<String>),
+    /// Nothing in the preset is installed.
+    Empty,
+}
+
+fn check_preset(resolution: &rbu_core::PresetResolution) -> Result<(), PresetProblem> {
+    if !resolution.ambiguous.is_empty() {
+        return Err(PresetProblem::Ambiguous(
+            resolution
+                .ambiguous
+                .iter()
+                .map(|entry| entry.reference.clone())
+                .collect(),
+        ));
+    }
+    if resolution.selected.is_empty() {
+        return Err(PresetProblem::Empty);
+    }
+    Ok(())
+}
+
+impl PresetProblem {
+    fn message(&self) -> String {
+        match self {
+            // Picking one of them would uninstall something the preset never
+            // named, so nothing runs until the preset is explicit.
+            Self::Ambiguous(references) => format!(
+                "preset entr{} match more than one installed application ({}); use the exact application id or the full name",
+                if references.len() == 1 { "y" } else { "ies" },
+                references.join(", ")
+            ),
+            Self::Empty => "preset matched no installed applications".to_string(),
+        }
+    }
+}
+
 type LoadedPresetSelection = (Option<String>, Vec<rbu_core::AppEntry>, Vec<String>);
 
 fn load_preset_selection(
@@ -217,6 +268,8 @@ fn load_preset_selection(
     })?;
     let preset =
         rbu_core::parse_preset_json(&text).map_err(|error| CommandError::fatal(error, json))?;
+    let resolution = rbu_core::resolve_preset(&preset, apps);
+    check_preset(&resolution).map_err(|problem| CommandError::fatal(problem.message(), json))?;
     let (selected, missing) = select_preset_apps(&preset, apps);
     if selected.is_empty() {
         return Err(CommandError::fatal(
@@ -381,7 +434,6 @@ fn junk_partition(
 fn run_cleanup(
     level: ConfidenceLevel,
     dry_run: bool,
-    schedule_reboot_delete: bool,
     apps: &[rbu_core::AppEntry],
     summary: &QueueSummary,
     context: &Context,
@@ -394,15 +446,14 @@ fn run_cleanup(
         .local_appdata
         .as_ref()
         .map(|root: &std::path::PathBuf| {
-            root.join("rbu")
-                .join("backups")
-                .join(format!("uninstall-{}", crate::commands::unix_seconds()))
+            rbu_core::staging::backup_run_directory(root, "uninstall")
         });
     let options = CleanupOptions {
         min_confidence: level,
         allow_questionable: level <= ConfidenceLevel::Questionable,
         delete_mode: DeleteMode::RecycleBin,
-        schedule_reboot_delete,
+        // Refused above when asked for; never on by default.
+        schedule_reboot_delete: false,
         backup_root,
         dry_run,
         ..CleanupOptions::default()
@@ -421,16 +472,22 @@ fn run_cleanup(
     (cleanup, junk)
 }
 
+/// `unresolved` counts the preset entries that named no installed application.
 fn status_for(
     summary: &QueueSummary,
     cleanup: Option<&CleanupReport>,
     dry_run: bool,
+    unresolved: usize,
 ) -> ExitStatus {
-    if dry_run {
-        return ExitStatus::Success;
-    }
     if summary.aborted {
         return ExitStatus::Failure;
+    }
+    if dry_run {
+        return if unresolved > 0 {
+            ExitStatus::Partial
+        } else {
+            ExitStatus::Success
+        };
     }
     let cleanup_failed = cleanup.is_some_and(|report| {
         report.aborted
@@ -439,7 +496,7 @@ fn status_for(
                 .iter()
                 .any(|result| result.status == rbu_core::CleanupStatus::Failed)
     });
-    if summary.failed() > 0 || summary.skipped() > 0 || cleanup_failed {
+    if summary.failed() > 0 || summary.skipped() > 0 || cleanup_failed || unresolved > 0 {
         return ExitStatus::Partial;
     }
     // Nothing failed, but the machine is not clean until Windows restarts.
@@ -549,7 +606,85 @@ mod tests {
             results: vec![result("skipped", QueueItemStatus::Skipped)],
             aborted: false,
         };
-        assert_eq!(status_for(&summary, None, false), ExitStatus::Partial);
+        assert_eq!(status_for(&summary, None, false, 0), ExitStatus::Partial);
+    }
+
+    fn succeeded(id: &str) -> QueueSummary {
+        QueueSummary {
+            results: vec![result(id, QueueItemStatus::Succeeded)],
+            aborted: false,
+        }
+    }
+
+    #[test]
+    fn a_preset_with_missing_apps_is_partial_even_in_a_dry_run() {
+        assert_eq!(
+            status_for(&succeeded("ok"), None, true, 0),
+            ExitStatus::Success
+        );
+        assert_eq!(
+            status_for(&succeeded("ok"), None, true, 2),
+            ExitStatus::Partial,
+            "a dry run of an incomplete preset is not a clean run"
+        );
+        assert_eq!(
+            status_for(&succeeded("ok"), None, false, 1),
+            ExitStatus::Partial
+        );
+    }
+
+    #[test]
+    fn an_aborted_run_is_a_failure_whatever_else_happened() {
+        let aborted = QueueSummary {
+            results: vec![result("ok", QueueItemStatus::Succeeded)],
+            aborted: true,
+        };
+        assert_eq!(status_for(&aborted, None, false, 1), ExitStatus::Failure);
+    }
+
+    #[test]
+    fn an_ambiguous_preset_is_refused_before_anything_runs() {
+        let mut both = app("a");
+        both.display_name = "Same App".into();
+        let mut other = app("b");
+        other.display_name = "Same App".into();
+        let apps = vec![both, other];
+        // A reference by name alone fits both installations.
+        let preset =
+            rbu_core::parse_preset_json(r#"{"version":1,"apps":[{"id":"","name":"Same App"}]}"#)
+                .expect("preset");
+        let resolution = rbu_core::resolve_preset(&preset, &apps);
+        let problem = check_preset(&resolution).expect_err("two apps share the name");
+        assert_eq!(
+            problem,
+            PresetProblem::Ambiguous(vec!["Same App".to_string()])
+        );
+        let message = problem.message();
+        assert!(
+            message.contains("more than one installed application"),
+            "{message}"
+        );
+        assert!(message.contains("Same App"), "{message}");
+        assert!(!apps.is_empty());
+    }
+
+    #[test]
+    fn an_exact_id_resolves_where_a_name_would_be_ambiguous() {
+        let mut both = app("a");
+        both.display_name = "Same App".into();
+        let mut other = app("b");
+        other.display_name = "Same App".into();
+        let apps = vec![both, other];
+        let preset =
+            rbu_core::parse_preset_json(r#"{"version":1,"apps":[{"id":"b","name":"Same App"}]}"#)
+                .expect("preset");
+        let resolution = rbu_core::resolve_preset(&preset, &apps);
+        check_preset(&resolution).expect("an exact id is never ambiguous");
+        assert_eq!(
+            resolution.selected,
+            vec![1],
+            "only the named id is selected"
+        );
     }
 
     #[test]
