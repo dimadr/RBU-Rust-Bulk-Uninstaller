@@ -44,7 +44,7 @@ function Set-UserPath($Value, $Kind) {
         if ($null -eq $Value) {
             $key.DeleteValue('Path', $false)
         } else {
-            $key.SetValue('Path', [string]$Value, [Microsoft.Win32.RegistryValueKind]$Kind)
+            $key.SetValue('Path', $Value, [Microsoft.Win32.RegistryValueKind]$Kind)
         }
     } finally {
         $key.Close()
@@ -188,6 +188,25 @@ try {
     Uninstall-Rbu
     Assert-UserPath "$keep;$appDir" 'String' 'uninstall: a mismatched record leaves the entry in PATH alone'
     Assert-True ($null -eq (Read-RecordEntry)) 'uninstall: a mismatched record is forgotten'
+
+    # 6. A REG_EXPAND_SZ PATH keeps its type through install and uninstall.
+    Set-UserPath "$keep;$other" ([Microsoft.Win32.RegistryValueKind]::ExpandString)
+    Install-Rbu 'addtopath'
+    Assert-UserPath "$keep;$other;$appDir" 'ExpandString' 'install: a REG_EXPAND_SZ PATH stays REG_EXPAND_SZ'
+    Assert-True ((Read-RecordEntry) -eq $appDir) 'install: the entry is recorded for an expanded PATH'
+    Uninstall-Rbu
+    Assert-UserPath "$keep;$other" 'ExpandString' 'uninstall: a REG_EXPAND_SZ PATH stays REG_EXPAND_SZ'
+    Assert-True ($null -eq (Read-RecordEntry)) 'uninstall: the expanded PATH record is forgotten'
+
+    # 7. A PATH that is not a string is left untouched and never recorded.
+    Set-UserPath 7 ([Microsoft.Win32.RegistryValueKind]::DWord)
+    Install-Rbu 'addtopath'
+    $path = Read-UserPath
+    Assert-True (($path.Value -eq 7) -and ($path.Kind -eq 'DWord')) 'install: a non-string PATH is left alone'
+    Assert-True ($null -eq (Read-RecordEntry)) 'install: a non-string PATH is not recorded'
+    Uninstall-Rbu
+    $path = Read-UserPath
+    Assert-True (($path.Value -eq 7) -and ($path.Kind -eq 'DWord')) 'uninstall: a non-string PATH is left alone'
 
     Write-Host 'The installer PATH checks passed.'
 } catch {

@@ -81,14 +81,6 @@ const
   EnvironmentKeyHKLM = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
   { In the hive itself, the installer remembers the PATH entry it added there. }
   PathRecordKey = 'Software\RBU';
-  REG_SZ = 1;
-  REG_EXPAND_SZ = 2;
-
-{ Inno Setup cannot report the type of a value, and a REG_SZ PATH must not
-  quietly become REG_EXPAND_SZ, so the type is asked for directly. }
-function RegQueryValueExW(hKey: Integer; lpValueName: String; lpReserved: DWORD;
-  var lpType: DWORD; lpData: DWORD; var lpcbData: DWORD): Integer;
-  external 'RegQueryValueExW@advapi32.dll stdcall';
 
 function HiveRootKey(Hive: Integer): Integer;
 begin
@@ -96,29 +88,6 @@ begin
     Result := HKLM
   else
     Result := HKCU;
-end;
-
-{ The type of the PATH value: REG_SZ, REG_EXPAND_SZ, or 0 when there is none. }
-function PathValueType(RootKey: Integer; const SubKey: String): DWORD;
-var
-  Kind, Size: DWORD;
-begin
-  Kind := 0;
-  Size := 0;
-  if RegQueryValueExW(RootKey, 'Path', 0, Kind, 0, Size) = 0 then
-    Result := Kind
-  else
-    Result := 0;
-end;
-
-{ Write PATH back in the type it had; a value that did not exist is created expanded. }
-function WritePathValue(RootKey: Integer; const SubKey, Value: String;
-  ValueType: DWORD): Boolean;
-begin
-  if ValueType = REG_SZ then
-    Result := RegWriteStringValue(RootKey, SubKey, 'Path', Value)
-  else
-    Result := RegWriteExpandStringValue(RootKey, SubKey, 'Path', Value);
 end;
 
 procedure RememberPathEntry(RootKey: Integer; const Entry, ValueAfter: String);
@@ -147,22 +116,24 @@ procedure UpdatePathHive(Hive: Integer; const SubKey, Entry: String;
   WantedHive: Integer);
 var
   RootKey: Integer;
-  ValueType: DWORD;
   State: TPathHiveState;
   PathValue, RecordEntry, ValueAfter: String;
   Action: TPathAction;
   Written: Boolean;
 begin
   RootKey := HiveRootKey(Hive);
-  ValueType := PathValueType(RootKey, SubKey);
-  if (ValueType <> 0) and (ValueType <> REG_SZ) and (ValueType <> REG_EXPAND_SZ) then
+  PathValue := '';
+  if not RegQueryStringValue(RootKey, SubKey, 'Path', PathValue) then
   begin
-    Log('PATH under ' + SubKey + ' is not a string; RBU leaves it alone');
-    Exit;
+    { A missing PATH is created on add; a non-string value is never rewritten. }
+    if RegValueExists(RootKey, SubKey, 'Path') then
+    begin
+      Log('PATH under ' + SubKey + ' is not a string; RBU leaves it alone');
+      Exit;
+    end;
+    PathValue := '';
   end;
 
-  PathValue := '';
-  RegQueryStringValue(RootKey, SubKey, 'Path', PathValue);
   RecordEntry := '';
   RegQueryStringValue(RootKey, PathRecordKey, 'PathEntry', RecordEntry);
   ValueAfter := '';
@@ -177,7 +148,7 @@ begin
   case Action of
     paAdd:
       begin
-        if not WritePathValue(RootKey, SubKey, State.Value, ValueType) then
+        if not RegWriteStringValue(RootKey, SubKey, 'Path', State.Value) then
         begin
           Log('Could not add ' + Entry + ' to PATH under ' + SubKey);
           Exit;
@@ -188,18 +159,16 @@ begin
       begin
         if (ValueAfter <> '') and (ValueAfter <> PathValue) then
           Log('PATH under ' + SubKey + ' changed since RBU was installed; only the RBU entry is removed');
-        if ValueType = 0 then
-          Written := True
-        else if State.Value = '' then
+        if State.Value = '' then
         begin
           { Windows keeps no empty user PATH; the system one stays, empty. }
           if Hive = PathHiveHKCU then
             Written := RegDeleteValue(RootKey, SubKey, 'Path')
           else
-            Written := WritePathValue(RootKey, SubKey, '', ValueType);
+            Written := RegWriteStringValue(RootKey, SubKey, 'Path', '');
         end
         else
-          Written := WritePathValue(RootKey, SubKey, State.Value, ValueType);
+          Written := RegWriteStringValue(RootKey, SubKey, 'Path', State.Value);
         if Written then
           ForgetPathEntry(RootKey)
         else
